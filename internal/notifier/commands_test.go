@@ -1,0 +1,271 @@
+package notifier
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/luuray/gammu_go/internal/config"
+	"github.com/luuray/gammu_go/internal/store"
+	"github.com/luuray/gammu_go/internal/worker"
+)
+
+type fakeServiceController struct {
+	startedAt time.Time
+	version   string
+	inboxMode string
+	snaps     []worker.DeviceStatusSnapshot
+	stats     store.QueueStats
+
+	mu        sync.Mutex
+	sendCalls []struct {
+		phoneID   string
+		recipient string
+		text      string
+		creatorID string
+	}
+	sendFn func(ctx context.Context, phoneID, recipient, text, creatorID string) (worker.SendSMSOutcome, error)
+}
+
+func (f *fakeServiceController) StartedAt() time.Time                     { return f.startedAt }
+func (f *fakeServiceController) Version() string                          { return f.version }
+func (f *fakeServiceController) InboxStorageMode() string                 { return f.inboxMode }
+func (f *fakeServiceController) DeviceSnapshots() []worker.DeviceStatusSnapshot { return f.snaps }
+func (f *fakeServiceController) QueueStats(context.Context) (store.QueueStats, error) {
+	return f.stats, nil
+}
+func (f *fakeServiceController) SendSMS(ctx context.Context, phoneID, recipient, text, creatorID string) (worker.SendSMSOutcome, error) {
+	f.mu.Lock()
+	f.sendCalls = append(f.sendCalls, struct {
+		phoneID   string
+		recipient string
+		text      string
+		creatorID string
+	}{phoneID, recipient, text, creatorID})
+	fn := f.sendFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, phoneID, recipient, text, creatorID)
+	}
+	return worker.SendSMSOutcome{
+		PhoneID:     phoneID,
+		DeviceLabel: "主卡",
+		Port:        "/dev/ttyUSB0",
+		Recipient:   recipient,
+		PartsCount:  2,
+		MessageRef:  88,
+		Duration:    420 * time.Millisecond,
+	}, nil
+}
+
+func TestTelegramClientSetMyCommandsAndGetUpdates(t *testing.T) {
+	var registered setMyCommandsReq
+	var gotUpdates bool
+
+	client, err := NewTelegramClient(config.TelegramConfig{
+		BotToken:           "BOTTOK",
+		ChatIDs:            []string{"-1001"},
+		APIBaseURL:         "https://api.telegram.test",
+		Timeout:            5 * time.Second,
+		CommandPollTimeout: 20 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewTelegramClient: %v", err)
+	}
+
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/botBOTTOK/setMyCommands":
+			if err := json.NewDecoder(r.Body).Decode(&registered); err != nil {
+				t.Errorf("decode setMyCommands: %v", err)
+			}
+			return jsonResponse(http.StatusOK, `{"ok":true,"result":true}`), nil
+		case "/botBOTTOK/getUpdates":
+			gotUpdates = true
+			return jsonResponse(http.StatusOK, `{"ok":true,"result":[{"update_id":10,"message":{"message_id":5,"from":{"id":42},"chat":{"id":-1001,"type":"supergroup"},"date":1700000000,"text":"/status"}}]}`), nil
+		default:
+			return jsonResponse(http.StatusNotFound, `{"ok":false}`), nil
+		}
+	})
+	client.httpClient.Transport = rt
+	client.pollClient.Transport = rt
+
+	if err := client.SetMyCommands(context.Background(), DefaultBotCommands); err != nil {
+		t.Fatalf("SetMyCommands failed: %v", err)
+	}
+	if len(registered.Commands) != 4 || registered.Commands[0].Command != "status" || registered.Commands[2].Command != "send" {
+		t.Fatalf("unexpected registered commands: %+v", registered.Commands)
+	}
+
+	updates, err := client.GetUpdates(context.Background(), 1, 20)
+	if err != nil {
+		t.Fatalf("GetUpdates failed: %v", err)
+	}
+	if !gotUpdates || len(updates) != 1 || updates[0].UpdateID != 10 || updates[0].Message.Text != "/status" {
+		t.Fatalf("unexpected updates: %+v", updates)
+	}
+}
+
+func TestCommandHandlerAuthStatusDevicesAndSend(t *testing.T) {
+	now := time.Date(2026, 12, 9, 23, 30, 0, 0, time.Local)
+	startedAt := now.Add(-2*time.Hour - 15*time.Minute)
+
+	var mu sync.Mutex
+	var replies []sendMessageReq
+
+	client, err := NewTelegramClient(config.TelegramConfig{
+		BotToken:   "BOTTOK",
+		ChatIDs:    []string{"-100999"},
+		APIBaseURL: "https://api.telegram.test",
+		Timeout:    5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewTelegramClient: %v", err)
+	}
+	client.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/botBOTTOK/sendMessage" {
+			var req sendMessageReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			replies = append(replies, req)
+			mu.Unlock()
+			return jsonResponse(http.StatusOK, `{"ok":true}`), nil
+		}
+		return jsonResponse(http.StatusOK, `{"ok":true}`), nil
+	})
+
+	ctrl := &fakeServiceController{
+		startedAt: startedAt,
+		version:   "v1.2.0",
+		inboxMode: "merged",
+		stats:     store.QueueStats{Pending: 1, Sent: 50, Failed: 0},
+		snaps: []worker.DeviceStatusSnapshot{
+			{
+				PhoneID:        "sim1",
+				Label:          "移动主卡",
+				Port:           "/dev/ttyUSB0",
+				State:          worker.StateOnline,
+				ConnectedSince: now.Add(-1 * time.Hour),
+				IMEI:           "860001111111111",
+				Signal:         85,
+				NetName:        "China Mobile",
+			},
+			{
+				PhoneID:        "sim2",
+				Label:          "联通副卡",
+				Port:           "/dev/ttyUSB2",
+				State:          worker.StateOffline,
+				LastError:      "TTY device unavailable: file does not exist",
+				ReconnectCount: 4,
+			},
+		},
+	}
+
+	h := NewCommandHandler(config.TelegramConfig{
+		ChatIDs:        []string{"-100999"},
+		AllowedUserIDs: []int64{10001},
+	}, client, ctrl, nil)
+	h.now = func() time.Time { return now }
+
+	// 1. Unauthorized chat must be silently ignored.
+	h.HandleMessage(context.Background(), &IncomingMessage{
+		MessageID: 1,
+		From:      &MessageUser{ID: 10001},
+		Chat:      MessageChat{ID: -999999},
+		Date:      now.Unix(),
+		Text:      "/status",
+	})
+	// 2. Unauthorized user inside authorized chat must be silently ignored.
+	h.HandleMessage(context.Background(), &IncomingMessage{
+		MessageID: 2,
+		From:      &MessageUser{ID: 77777},
+		Chat:      MessageChat{ID: -100999},
+		Date:      now.Unix(),
+		Text:      "/send sim1 10086 hack",
+	})
+	if len(replies) != 0 {
+		t.Fatalf("expected 0 replies for unauthorized callers, got %d", len(replies))
+	}
+
+	// 3. Authorized /status@gammu_bot
+	h.HandleMessage(context.Background(), &IncomingMessage{
+		MessageID: 3,
+		From:      &MessageUser{ID: 10001},
+		Chat:      MessageChat{ID: -100999},
+		Date:      now.Unix(),
+		Text:      "/status@gammu_bot",
+	})
+
+	// 4. Authorized /send with multiline body
+	h.HandleMessage(context.Background(), &IncomingMessage{
+		MessageID: 4,
+		From:      &MessageUser{ID: 10001},
+		Chat:      MessageChat{ID: -100999},
+		Date:      now.Unix(),
+		Text:      "/send sim1 +8613800138000 第一行内容\n第二行 带空格",
+	})
+
+	// 5. Stale /send sent before daemon start -> ignored with warning reply, NOT transmitted!
+	h.HandleMessage(context.Background(), &IncomingMessage{
+		MessageID: 5,
+		From:      &MessageUser{ID: 10001},
+		Chat:      MessageChat{ID: -100999},
+		Date:      startedAt.Add(-10 * time.Minute).Unix(),
+		Text:      "/send sim1 10086 old message",
+	})
+
+	// 6. Send failure returns error details
+	ctrl.sendFn = func(context.Context, string, string, string, string) (worker.SendSMSOutcome, error) {
+		return worker.SendSMSOutcome{}, errors.New("设备 sim2 当前不在线")
+	}
+	h.HandleMessage(context.Background(), &IncomingMessage{
+		MessageID: 6,
+		From:      &MessageUser{ID: 10001},
+		Chat:      MessageChat{ID: -100999},
+		Date:      now.Unix(),
+		Text:      "/send sim2 10010 test",
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(replies) != 4 {
+		t.Fatalf("expected 4 replies, got %d", len(replies))
+	}
+
+	statusReply := replies[0].Text
+	if !strings.Contains(statusReply, "在线 1 / 总计 2") ||
+		!strings.Contains(statusReply, "860001111111111") ||
+		!strings.Contains(statusReply, "待发 1 ｜ 已发 50 ｜ 失败 0") ||
+		!strings.Contains(statusReply, "离线 (重连中)") {
+		t.Fatalf("unexpected /status reply:\n%s", statusReply)
+	}
+
+	sendOKReply := replies[1].Text
+	if !strings.Contains(sendOKReply, "短信发送成功") || !strings.Contains(sendOKReply, "2 条") {
+		t.Fatalf("unexpected /send success reply:\n%s", sendOKReply)
+	}
+
+	staleReply := replies[2].Text
+	if !strings.Contains(staleReply, "启动之前") {
+		t.Fatalf("expected stale command guard reply, got:\n%s", staleReply)
+	}
+
+	failReply := replies[3].Text
+	if !strings.Contains(failReply, "短信发送失败") || !strings.Contains(failReply, "当前不在线") {
+		t.Fatalf("expected /send failure reply, got:\n%s", failReply)
+	}
+
+	ctrl.mu.Lock()
+	defer ctrl.mu.Unlock()
+	if len(ctrl.sendCalls) != 2 {
+		t.Fatalf("expected exactly 2 SendSMS calls (stale ignored), got %d", len(ctrl.sendCalls))
+	}
+	if ctrl.sendCalls[0].text != "第一行内容\n第二行 带空格" {
+		t.Fatalf("expected multiline body preserved, got %q", ctrl.sendCalls[0].text)
+	}
+}

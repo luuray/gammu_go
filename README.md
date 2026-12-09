@@ -6,7 +6,8 @@
   - 启动时部分或全部 TTY 未就绪/连接失败**不会导致服务崩溃或阻塞正常端口**；超观察窗口后汇总日志并推送 Telegram 告警，后台按指数退避持续探测重连。
   - 运行期间通过**设备节点 `(Dev, Ino)` 漂移检测** + **`libgammu` 错误分级判定**，实时捕获 USB 拔插、掉线重枚举、AT 假死等故障，立即释放失效句柄与串口锁、将 Gammu `phones` 表置为离线，并在硬件恢复后自动重连、排空离线期间滞留在 SIM 卡的短信。
 - **长短信（UDH）驻卡等待拼接**：分片未收齐前暂不删卡，收齐或超过 `multipart_timeout` 后完整拼合入库并一次性清理所有槽位。
-- **100% 兼容原版 Gammu MySQL 表结构**：复用 `gammu` / `inbox` / `phones` 表，不破坏老库字段；同时用独立副表 `telegram_notify_queue` 实现**单事务入库后立即删 SIM 卡防满卡** + **Telegram 异步指数退避重试推送**。
+- **100% 兼容原版 Gammu MySQL 表结构**：复用 `gammu` / `inbox` / `phones` / `sentitems` 表，不破坏老库字段；同时用独立副表 `telegram_notify_queue` 实现**单事务入库后立即删 SIM 卡防满卡** + **Telegram 异步指数退避重试推送**。
+- **Telegram Bot 交互命令**：服务启动时自动通过 `setMyCommands` 注册命令菜单，支持长轮询接收 `/status`（查看服务与所有 TTY 串口状态）、`/devices`（列出可用设备 ID）、`/send <设备ID> <手机号> <内容>`（使用指定串口设备发送短信并记录到 Gammu `sentitems` 表）及 `/help`。
 
 ---
 
@@ -99,7 +100,25 @@ sudo journalctl -u gammu-smsd-go -f
 
 ---
 
-## 五、常见问题排查
+## 五、Telegram Bot 交互命令
+
+当 `telegram.enabled: true` 且 `telegram.commands_enabled: true`（默认开启）时，服务启动后会自动向 Telegram 注册菜单命令并通过 `getUpdates` 长轮询接收调用（无需公网 IP 或 Webhook，自动复用 `telegram.proxy_url` 代理）。
+
+| 命令 | 说明 | 示例 |
+| --- | --- | --- |
+| `/status` | 查看服务版本、运行时长、MySQL 入库模式、推送队列统计，以及每个 TTY 设备的在线状态、IMEI、信号强度、运营商、重连次数与异常原因 | `/status` |
+| `/devices` | 简洁列出所有已配置设备 ID、名称、串口路径及在线状态 | `/devices` |
+| `/send <设备ID> <号码> <内容>` | 指定某个在线 TTY 设备发送短信（支持中文长短信自动 UDH 拆分、支持多行正文），并同步归档至 Gammu `sentitems` 表 | `/send sim1_cmcc +8613800138000 您好，测试短信` |
+| `/help` | 查看所有命令说明与发信示例 | `/help` |
+
+### 权限与安全保护
+- **Chat 白名单**：仅响应来自 `telegram.chat_ids` 中配置的私聊或群组命令，其他陌生会话的命令会被静默忽略并记录 `WARN` 日志。
+- **可选 User ID 二次白名单**：群组场景下可在 `telegram.allowed_user_ids` 中限定仅允许特定管理员用户调用命令。
+- **重启防误发保护**：对于发送时间早于本次服务启动前 2 分钟的历史 `/send` 指令会自动拦截提示，防止服务重启后误发旧指令。
+
+---
+
+## 六、常见问题排查
 
 - **启动提示部分 TTY 未就绪**：请检查 `sudo ls -l /dev/ttyUSB*` 权限及用户是否在 `dialout` 组；确认没有同时运行原版 `gammu-smsd` 或 `ModemManager` 占用同一串口（建议停用 `ModemManager`：`sudo systemctl disable --now ModemManager`）。
 - **开启底层 AT 指令日志**：将 `log.level: "debug"` 且 `log.gammu_debug: true` 即可实时输出 `libgammu` 与模组的完整 AT 交互日志。

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/luuray/gammu_go/internal/config"
 	"github.com/luuray/gammu_go/internal/gammu"
@@ -66,9 +67,10 @@ func main() {
 	logger.Info("connected to MySQL successfully", "auto_migrate", cfg.MySQL.AutoMigrateEnabled())
 
 	var disp *notifier.Dispatcher
+	var tgClient *notifier.TelegramClient
 	var triggerFn func()
 	if cfg.Telegram.IsEnabled() {
-		tgClient, err := notifier.NewTelegramClient(cfg.Telegram)
+		tgClient, err = notifier.NewTelegramClient(cfg.Telegram)
 		if err != nil {
 			logger.Error("initialize Telegram client failed", "error", err)
 			os.Exit(1)
@@ -95,15 +97,53 @@ func main() {
 	})
 	mgr.Start(ctx)
 
-	<-ctx.Done()
-	logger.Info("shutdown signal received, stopping TTY workers and Telegram dispatcher")
+	var cmdHandler *notifier.CommandHandler
+	if cfg.Telegram.CommandsAreEnabled() && tgClient != nil {
+		ctrl := &daemonController{
+			mgr:       mgr,
+			store:     st,
+			version:   version,
+			inboxMode: cfg.MySQL.InboxStorageMode,
+		}
+		cmdHandler = notifier.NewCommandHandler(
+			cfg.Telegram,
+			tgClient,
+			ctrl,
+			logger.With("component", "tg_commands"),
+		)
+		cmdHandler.Start(ctx)
+	}
 
+	<-ctx.Done()
+	logger.Info("shutdown signal received, stopping Telegram commands, TTY workers, and dispatcher")
+
+	if cmdHandler != nil {
+		cmdHandler.Wait()
+	}
 	mgr.Wait()
 	if disp != nil {
 		disp.Wait()
 	}
 
 	logger.Info("gammu-smsd-go stopped cleanly")
+}
+
+type daemonController struct {
+	mgr       *worker.Manager
+	store     store.Store
+	version   string
+	inboxMode string
+}
+
+func (c *daemonController) StartedAt() time.Time                     { return c.mgr.StartedAt() }
+func (c *daemonController) Version() string                          { return c.version }
+func (c *daemonController) InboxStorageMode() string                 { return c.inboxMode }
+func (c *daemonController) DeviceSnapshots() []worker.DeviceStatusSnapshot { return c.mgr.Snapshots() }
+func (c *daemonController) QueueStats(ctx context.Context) (store.QueueStats, error) {
+	return c.store.GetQueueStats(ctx)
+}
+func (c *daemonController) SendSMS(ctx context.Context, phoneID, recipient, text, creatorID string) (worker.SendSMSOutcome, error) {
+	return c.mgr.SendSMS(ctx, phoneID, recipient, text, creatorID)
 }
 
 func newLogger(level string) *slog.Logger {

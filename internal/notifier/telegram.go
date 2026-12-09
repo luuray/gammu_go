@@ -38,9 +38,10 @@ type Sender interface {
 	SendTask(ctx context.Context, task store.NotificationTask) error
 }
 
-// TelegramClient sends formatted HTML messages to one or more Telegram chats.
+// TelegramClient sends formatted HTML messages and handles Bot API command polling.
 type TelegramClient struct {
 	httpClient *http.Client
+	pollClient *http.Client
 	apiBaseURL string
 	botToken   string
 	chatIDs    []string
@@ -91,10 +92,19 @@ func NewTelegramClient(cfg config.TelegramConfig) (*TelegramClient, error) {
 		}
 	}
 
+	pollTimeout := cfg.CommandPollTimeout
+	if pollTimeout <= 0 {
+		pollTimeout = 25 * time.Second
+	}
+
 	return &TelegramClient{
 		httpClient: &http.Client{
 			Transport: transport,
 			Timeout:   cfg.Timeout,
+		},
+		pollClient: &http.Client{
+			Transport: transport,
+			Timeout:   pollTimeout + 15*time.Second,
 		},
 		apiBaseURL: strings.TrimRight(cfg.APIBaseURL, "/"),
 		botToken:   cfg.BotToken,
@@ -120,23 +130,168 @@ type sendMessageReq struct {
 	Text                  string `json:"text"`
 	ParseMode             string `json:"parse_mode"`
 	DisableWebPagePreview bool   `json:"disable_web_page_preview"`
+	ReplyToMessageID      int64  `json:"reply_to_message_id,omitempty"`
 }
 
-type telegramAPIResp struct {
-	OK          bool   `json:"ok"`
-	ErrorCode   int    `json:"error_code"`
+// BotCommand defines a Telegram Bot menu command registered via setMyCommands.
+type BotCommand struct {
+	Command     string `json:"command"`
 	Description string `json:"description"`
-	Parameters  struct {
-		RetryAfter int `json:"retry_after"`
-	} `json:"parameters"`
+}
+
+// Update represents a single update returned by Telegram getUpdates.
+type Update struct {
+	UpdateID int64            `json:"update_id"`
+	Message  *IncomingMessage `json:"message,omitempty"`
+}
+
+// IncomingMessage represents an incoming Telegram message containing a command.
+type IncomingMessage struct {
+	MessageID int64        `json:"message_id"`
+	From      *MessageUser `json:"from,omitempty"`
+	Chat      MessageChat  `json:"chat"`
+	Date      int64        `json:"date"`
+	Text      string       `json:"text"`
+}
+
+// MessageUser identifies the Telegram user who sent a message.
+type MessageUser struct {
+	ID        int64  `json:"id"`
+	Username  string `json:"username,omitempty"`
+	FirstName string `json:"first_name,omitempty"`
+}
+
+// MessageChat identifies the Telegram chat (private/group/supergroup).
+type MessageChat struct {
+	ID   int64  `json:"id"`
+	Type string `json:"type"`
+}
+
+type setMyCommandsReq struct {
+	Commands []BotCommand `json:"commands"`
+}
+
+type getUpdatesReq struct {
+	Offset         int64    `json:"offset,omitempty"`
+	Timeout        int      `json:"timeout"`
+	AllowedUpdates []string `json:"allowed_updates,omitempty"`
+}
+
+type getUpdatesResp struct {
+	OK          bool     `json:"ok"`
+	ErrorCode   int      `json:"error_code"`
+	Description string   `json:"description"`
+	Result      []Update `json:"result"`
+}
+
+// SetMyCommands registers the Bot's command menu with Telegram.
+func (c *TelegramClient) SetMyCommands(ctx context.Context, cmds []BotCommand) error {
+	bodyBytes, err := json.Marshal(setMyCommandsReq{Commands: cmds})
+	if err != nil {
+		return fmt.Errorf("marshal setMyCommands payload: %w", err)
+	}
+	endpoint := fmt.Sprintf("%s/bot%s/setMyCommands", c.apiBaseURL, c.botToken)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return fmt.Errorf("create setMyCommands request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("call setMyCommands: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return fmt.Errorf("read setMyCommands response: %w", err)
+	}
+
+	var apiResp telegramAPIResp
+	_ = json.Unmarshal(respBody, &apiResp)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !apiResp.OK {
+		desc := apiResp.Description
+		if desc == "" {
+			desc = strings.TrimSpace(string(respBody))
+		}
+		return fmt.Errorf("telegram setMyCommands error (status=%d, code=%d): %s", resp.StatusCode, apiResp.ErrorCode, desc)
+	}
+	return nil
+}
+
+// GetUpdates long-polls Telegram for incoming message updates starting at offset.
+func (c *TelegramClient) GetUpdates(ctx context.Context, offset int64, timeoutSec int) ([]Update, error) {
+	if timeoutSec <= 0 {
+		timeoutSec = 25
+	}
+	bodyBytes, err := json.Marshal(getUpdatesReq{
+		Offset:         offset,
+		Timeout:        timeoutSec,
+		AllowedUpdates: []string{"message"},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("marshal getUpdates payload: %w", err)
+	}
+
+	endpoint := fmt.Sprintf("%s/bot%s/getUpdates", c.apiBaseURL, c.botToken)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, fmt.Errorf("create getUpdates request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	client := c.pollClient
+	if client == nil {
+		client = c.httpClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("call getUpdates: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+	if err != nil {
+		return nil, fmt.Errorf("read getUpdates response: %w", err)
+	}
+
+	var apiResp getUpdatesResp
+	if err := json.Unmarshal(respBody, &apiResp); err != nil {
+		return nil, fmt.Errorf("decode getUpdates response (status=%d): %w", resp.StatusCode, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !apiResp.OK {
+		return nil, fmt.Errorf("telegram getUpdates error (status=%d, code=%d): %s", resp.StatusCode, apiResp.ErrorCode, apiResp.Description)
+	}
+	return apiResp.Result, nil
+}
+
+// SendReplyHTML sends an HTML-formatted reply to a specific chat (optionally replying to a message ID).
+func (c *TelegramClient) SendReplyHTML(ctx context.Context, chatID string, replyToMessageID int64, htmlText string) error {
+	chunks := splitHTMLMessage(htmlText, maxTelegramRunes)
+	for i, chunk := range chunks {
+		replyID := int64(0)
+		if i == 0 {
+			replyID = replyToMessageID
+		}
+		if err := c.sendMessageWithReply(ctx, chatID, replyID, chunk); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *TelegramClient) sendMessage(ctx context.Context, chatID, text string) error {
+	return c.sendMessageWithReply(ctx, chatID, 0, text)
+}
+
+func (c *TelegramClient) sendMessageWithReply(ctx context.Context, chatID string, replyToMessageID int64, text string) error {
 	payload := sendMessageReq{
 		ChatID:                chatID,
 		Text:                  text,
 		ParseMode:             "HTML",
 		DisableWebPagePreview: true,
+		ReplyToMessageID:      replyToMessageID,
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -275,6 +430,43 @@ func splitRunesForHTML(s string, maxEscapedRunes int) []string {
 		chunks = append(chunks, cur.String())
 	}
 	return chunks
+}
+
+func splitHTMLMessage(s string, maxRunes int) []string {
+	if len([]rune(s)) <= maxRunes {
+		return []string{s}
+	}
+	lines := strings.Split(s, "\n")
+	var chunks []string
+	var cur strings.Builder
+	curRunes := 0
+	for _, line := range lines {
+		lineRunes := len([]rune(line))
+		if curRunes > 0 && curRunes+1+lineRunes > maxRunes {
+			chunks = append(chunks, cur.String())
+			cur.Reset()
+			curRunes = 0
+		}
+		if curRunes > 0 {
+			cur.WriteByte('\n')
+			curRunes++
+		}
+		cur.WriteString(line)
+		curRunes += lineRunes
+	}
+	if cur.Len() > 0 {
+		chunks = append(chunks, cur.String())
+	}
+	return chunks
+}
+
+type telegramAPIResp struct {
+	OK          bool   `json:"ok"`
+	ErrorCode   int    `json:"error_code"`
+	Description string `json:"description"`
+	Parameters  struct {
+		RetryAfter int `json:"retry_after"`
+	} `json:"parameters"`
 }
 
 // ExtractRetryAfter checks if an error is a Telegram RetryAfterError.
