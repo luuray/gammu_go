@@ -55,6 +55,7 @@ GSM_Error gammu_go_read_info(GSM_StateMachine *s, gammu_device_info_t *out_info)
 GSM_Error gammu_go_poll_sms(GSM_StateMachine *s, gammu_sms_batch_t *out_batch);
 void gammu_go_free_sms_batch(gammu_sms_batch_t *batch);
 GSM_Error gammu_go_delete_sms(GSM_StateMachine *s, int location);
+GSM_Error gammu_go_send_sms(GSM_StateMachine *s, const char *recipient, const char *utf8_text, int timeout_sec, int *out_parts, int *out_mr);
 int gammu_go_is_disconnect_error(GSM_Error err);
 const char *gammu_go_error_string(GSM_Error err);
 

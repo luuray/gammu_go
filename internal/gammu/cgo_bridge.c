@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static char *gammu_unicode_to_utf8_alloc(const unsigned char *unicode_str) {
     if (unicode_str == NULL) {
@@ -446,4 +447,130 @@ GSM_Error gammu_go_delete_sms(GSM_StateMachine *s, int location) {
     del.Folder = 0;
     del.Location = location;
     return GSM_DeleteSMS(s, &del);
+}
+
+typedef struct {
+    int done;
+    int status;
+    int message_ref;
+} gammu_send_cb_ctx_t;
+
+static void gammu_send_status_cb(GSM_StateMachine *sm, int status, int mr, void *user_data) {
+    (void)sm;
+    gammu_send_cb_ctx_t *ctx = (gammu_send_cb_ctx_t *)user_data;
+    if (ctx != NULL) {
+        ctx->status = status;
+        ctx->message_ref = mr;
+        ctx->done = 1;
+    }
+}
+
+GSM_Error gammu_go_send_sms(GSM_StateMachine *s, const char *recipient, const char *utf8_text, int timeout_sec, int *out_parts, int *out_mr) {
+    if (s == NULL) {
+        return ERR_NOTCONNECTED;
+    }
+    if (recipient == NULL || recipient[0] == '\0' || utf8_text == NULL) {
+        return ERR_UNKNOWN;
+    }
+
+    size_t recip_len = strlen(recipient);
+    if (recip_len > GSM_MAX_NUMBER_LENGTH) {
+        return ERR_UNKNOWN;
+    }
+
+    size_t text_len = strlen(utf8_text);
+    unsigned char *unicode_buf = (unsigned char *)calloc(1, (text_len + 2) * 4);
+    if (unicode_buf == NULL) {
+        return ERR_MOREMEMORY;
+    }
+    DecodeUTF8(unicode_buf, utf8_text, text_len);
+
+    gboolean need_unicode = FALSE;
+    for (size_t i = 0; i < text_len; i++) {
+        if (((unsigned char)utf8_text[i]) >= 0x80) {
+            need_unicode = TRUE;
+            break;
+        }
+    }
+
+    GSM_MultiPartSMSInfo mp_info;
+    GSM_ClearMultiPartSMSInfo(&mp_info);
+    mp_info.Class = -1;
+    mp_info.UnicodeCoding = need_unicode;
+    mp_info.EntriesNum = 1;
+    mp_info.Entries[0].ID = SMS_ConcatenatedTextLong;
+    mp_info.Entries[0].Buffer = unicode_buf;
+
+    GSM_MultiSMSMessage multi_sms;
+    memset(&multi_sms, 0, sizeof(multi_sms));
+
+    GSM_Error err = GSM_EncodeMultiPartSMS(GSM_GetDI(s), &mp_info, &multi_sms);
+    free(unicode_buf);
+    if (err != ERR_NONE) {
+        return err;
+    }
+    if (multi_sms.Number <= 0) {
+        return ERR_UNKNOWN;
+    }
+
+    GSM_SMSC smsc;
+    memset(&smsc, 0, sizeof(smsc));
+    smsc.Location = 1;
+    GSM_Error smsc_err = GSM_GetSMSC(s, &smsc);
+    if (smsc_err != ERR_NONE && gammu_go_is_disconnect_error(smsc_err)) {
+        return smsc_err;
+    }
+
+    if (timeout_sec <= 0) {
+        timeout_sec = 30;
+    }
+
+    gammu_send_cb_ctx_t cb_ctx;
+    GSM_SetSendSMSStatusCallback(s, gammu_send_status_cb, &cb_ctx);
+
+    int last_mr = -1;
+    for (int i = 0; i < multi_sms.Number; i++) {
+        if (smsc_err == ERR_NONE) {
+            CopyUnicodeString(multi_sms.SMS[i].SMSC.Number, smsc.Number);
+        } else {
+            multi_sms.SMS[i].SMSC.Location = 1;
+        }
+        DecodeUTF8(multi_sms.SMS[i].Number, recipient, recip_len);
+        multi_sms.SMS[i].PDU = SMS_Submit;
+
+        cb_ctx.done = 0;
+        cb_ctx.status = -1;
+        cb_ctx.message_ref = -1;
+
+        err = GSM_SendSMS(s, &multi_sms.SMS[i]);
+        if (err != ERR_NONE) {
+            GSM_SetSendSMSStatusCallback(s, NULL, NULL);
+            return err;
+        }
+
+        time_t deadline = time(NULL) + (time_t)timeout_sec;
+        while (!cb_ctx.done) {
+            if (time(NULL) >= deadline) {
+                GSM_SetSendSMSStatusCallback(s, NULL, NULL);
+                return ERR_TIMEOUT;
+            }
+            GSM_ReadDevice(s, TRUE);
+        }
+
+        if (cb_ctx.status != 0) {
+            GSM_SetSendSMSStatusCallback(s, NULL, NULL);
+            return ERR_UNKNOWN;
+        }
+        last_mr = cb_ctx.message_ref;
+    }
+
+    GSM_SetSendSMSStatusCallback(s, NULL, NULL);
+
+    if (out_parts != NULL) {
+        *out_parts = multi_sms.Number;
+    }
+    if (out_mr != NULL) {
+        *out_mr = last_mr;
+    }
+    return ERR_NONE;
 }

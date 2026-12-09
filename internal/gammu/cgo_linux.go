@@ -186,6 +186,39 @@ func (m *cgoModem) DeleteSMSLocation(location int) error {
 	return nil
 }
 
+func (m *cgoModem) SendSMS(recipient, text string, partTimeout time.Duration) (SendSMSResult, error) {
+	if m.sm == nil {
+		return SendSMSResult{}, &ModemError{
+			Op:       "send_sms",
+			Message:  "modem already closed",
+			Category: ErrCategoryDisconnect,
+		}
+	}
+
+	cRecipient := C.CString(recipient)
+	defer C.free(unsafe.Pointer(cRecipient))
+
+	cText := C.CString(text)
+	defer C.free(unsafe.Pointer(cText))
+
+	timeoutSec := int(partTimeout.Seconds())
+	if timeoutSec <= 0 {
+		timeoutSec = 30
+	}
+
+	var outParts C.int
+	var outMR C.int
+	errCode := C.gammu_go_send_sms(m.sm, cRecipient, cText, C.int(timeoutSec), &outParts, &outMR)
+	if errCode != C.ERR_NONE {
+		return SendSMSResult{}, wrapGammuError("send_sms", errCode)
+	}
+
+	return SendSMSResult{
+		PartsCount: int(outParts),
+		MessageRef: int(outMR),
+	}, nil
+}
+
 func (m *cgoModem) Close() error {
 	if m.sm != nil {
 		C.gammu_go_close(m.sm)

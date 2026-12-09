@@ -84,11 +84,18 @@ type LinkedSMSGroup struct {
 	Parts       []RawSMSPart
 }
 
+// SendSMSResult reports transmission details returned by libgammu after GSM_SendSMS completes.
+type SendSMSResult struct {
+	PartsCount int
+	MessageRef int
+}
+
 // Modem abstracts a single libgammu GSM_StateMachine connection bound to one TTY port.
 type Modem interface {
 	ReadDeviceInfo() (DeviceInfo, error)
 	PollSMSGroups() ([]LinkedSMSGroup, error)
 	DeleteSMSLocation(location int) error
+	SendSMS(recipient, text string, partTimeout time.Duration) (SendSMSResult, error)
 	Close() error
 }
 

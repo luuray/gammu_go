@@ -24,6 +24,7 @@ type Manager struct {
 	notifyDeviceEvents  bool
 	triggerNotifier     func()
 	now                 func() time.Time
+	startedAt           time.Time
 
 	wg sync.WaitGroup
 }
@@ -58,7 +59,46 @@ func NewManager(
 		notifyDeviceEvents:  opts.NotifyDeviceEvents,
 		triggerNotifier:     opts.TriggerNotifier,
 		now:                 nowFn,
+		startedAt:           nowFn(),
 	}
+}
+
+// StartedAt returns the timestamp when the Manager was initialized.
+func (m *Manager) StartedAt() time.Time {
+	return m.startedAt
+}
+
+// SendSMS dispatches an outbound SMS to the configured TTY device matching phoneID.
+func (m *Manager) SendSMS(ctx context.Context, phoneID, recipient, text, creatorID string) (SendSMSOutcome, error) {
+	target := strings.TrimSpace(phoneID)
+	var matched *DeviceWorker
+	for _, w := range m.workers {
+		if w.cfg.PhoneID == target {
+			matched = w
+			break
+		}
+	}
+	if matched == nil {
+		for _, w := range m.workers {
+			if strings.EqualFold(w.cfg.PhoneID, target) {
+				matched = w
+				break
+			}
+		}
+	}
+	if matched == nil {
+		ids := make([]string, 0, len(m.workers))
+		for _, w := range m.workers {
+			ids = append(ids, w.cfg.PhoneID)
+		}
+		return SendSMSOutcome{}, fmt.Errorf("未找到设备 %q，可用设备 ID：%s", target, strings.Join(ids, ", "))
+	}
+
+	return matched.SendSMS(ctx, SendSMSRequest{
+		Recipient: recipient,
+		Text:      text,
+		CreatorID: creatorID,
+	})
 }
 
 // Start launches all TTY workers concurrently and spawns a non-blocking startup health summary monitor.

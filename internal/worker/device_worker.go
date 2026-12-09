@@ -36,6 +36,37 @@ type DeviceStatusSnapshot struct {
 	ConsecutiveErrors int
 	ReconnectCount    int
 	IMEI              string
+	Signal            int
+	NetName           string
+	PendingMultipart  int
+}
+
+// SendSMSRequest specifies an outbound SMS dispatched to a particular TTY DeviceWorker.
+type SendSMSRequest struct {
+	Recipient string
+	Text      string
+	CreatorID string
+}
+
+// SendSMSOutcome reports the result of an outbound SMS transmission.
+type SendSMSOutcome struct {
+	PhoneID     string
+	DeviceLabel string
+	Port        string
+	Recipient   string
+	PartsCount  int
+	MessageRef  int
+	Duration    time.Duration
+}
+
+type workerSendJob struct {
+	req    SendSMSRequest
+	respCh chan workerSendResp
+}
+
+type workerSendResp struct {
+	outcome SendSMSOutcome
+	err     error
 }
 
 // WorkerOptions configures optional hooks and runtime dependencies for DeviceWorker.
@@ -66,6 +97,7 @@ type DeviceWorker struct {
 
 	bootDoneOnce sync.Once
 	bootDoneCh   chan struct{}
+	sendCh       chan workerSendJob
 
 	statusMu sync.RWMutex
 	status   DeviceStatusSnapshot
@@ -114,12 +146,14 @@ func NewDeviceWorker(
 		now:           nowFn,
 		assembler:     NewMultipartAssembler(cfg.MultipartTimeout),
 		bootDoneCh:    make(chan struct{}),
+		sendCh:        make(chan workerSendJob, 8),
 		backoff:       cfg.ReconnectBackoff,
 		status: DeviceStatusSnapshot{
 			PhoneID: cfg.PhoneID,
 			Label:   cfg.Label,
 			Port:    cfg.Port,
 			State:   StateStarting,
+			Signal:  -1,
 		},
 	}
 }
@@ -135,6 +169,38 @@ func (w *DeviceWorker) Snapshot() DeviceStatusSnapshot {
 // its very first connection attempt (whether it succeeded or failed).
 func (w *DeviceWorker) BootAttemptDone() <-chan struct{} {
 	return w.bootDoneCh
+}
+
+// SendSMS enqueues an outbound SMS to run serially on the worker's OS thread that owns
+// the libgammu GSM_StateMachine. Fails fast if the TTY device is currently offline.
+func (w *DeviceWorker) SendSMS(ctx context.Context, req SendSMSRequest) (SendSMSOutcome, error) {
+	snap := w.Snapshot()
+	if snap.State != StateOnline {
+		reason := snap.LastError
+		if reason == "" {
+			reason = string(snap.State)
+		}
+		return SendSMSOutcome{}, fmt.Errorf("设备 %s [%s] (%s) 当前不在线（%s），无法发送短信",
+			snap.Label, snap.PhoneID, snap.Port, reason)
+	}
+
+	job := workerSendJob{
+		req:    req,
+		respCh: make(chan workerSendResp, 1),
+	}
+
+	select {
+	case <-ctx.Done():
+		return SendSMSOutcome{}, ctx.Err()
+	case w.sendCh <- job:
+	}
+
+	select {
+	case <-ctx.Done():
+		return SendSMSOutcome{}, ctx.Err()
+	case resp := <-job.respCh:
+		return resp.outcome, resp.err
+	}
 }
 
 func (w *DeviceWorker) markBootAttemptDone() {
@@ -256,6 +322,8 @@ func (w *DeviceWorker) tryConnect(ctx context.Context) error {
 	if info.IMEI != "" {
 		w.status.IMEI = info.IMEI
 	}
+	w.status.Signal = info.Signal
+	w.status.NetName = info.NetName
 	w.statusMu.Unlock()
 
 	w.logger.Info("TTY modem connected and listening",
@@ -284,10 +352,18 @@ func (w *DeviceWorker) runConnectedLoop(ctx context.Context) {
 	hbTicker := time.NewTicker(w.cfg.HeartbeatInterval)
 	defer hbTicker.Stop()
 
+	defer w.drainQueuedSendJobs("串口连接已断开，发送任务已中止")
+
 	for w.modem != nil {
 		select {
 		case <-ctx.Done():
 			return
+		case job := <-w.sendCh:
+			if !w.verifyDeviceNode(ctx) {
+				job.respCh <- workerSendResp{err: errors.New("串口设备节点已断开，无法发送短信")}
+				return
+			}
+			w.executeSendJob(ctx, job)
 		case <-pollTicker.C:
 			if !w.verifyDeviceNode(ctx) {
 				return
@@ -299,6 +375,83 @@ func (w *DeviceWorker) runConnectedLoop(ctx context.Context) {
 			}
 			w.heartbeatOnce(ctx)
 		}
+	}
+}
+
+func (w *DeviceWorker) drainQueuedSendJobs(reason string) {
+	for {
+		select {
+		case job := <-w.sendCh:
+			job.respCh <- workerSendResp{err: errors.New(reason)}
+		default:
+			return
+		}
+	}
+}
+
+func (w *DeviceWorker) executeSendJob(ctx context.Context, job workerSendJob) {
+	if w.modem == nil {
+		job.respCh <- workerSendResp{err: errors.New("串口当前未连接")}
+		return
+	}
+
+	start := w.now()
+	res, err := w.modem.SendSMS(job.req.Recipient, job.req.Text, w.cfg.SendTimeout)
+	elapsed := w.now().Sub(start)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+
+	rec := store.SentSMSRecord{
+		PhoneID:           w.cfg.PhoneID,
+		IMEI:              w.lastIMEI,
+		DestinationNumber: job.req.Recipient,
+		Class:             -1,
+		TextDecoded:       job.req.Text,
+		PartsCount:        res.PartsCount,
+		TPMR:              res.MessageRef,
+		Success:           err == nil,
+		StatusError:       -1,
+		CreatorID:         job.req.CreatorID,
+		SentAt:            w.now(),
+	}
+	if err != nil {
+		rec.StatusError = 1
+	}
+
+	if dbErr := w.store.RecordSentSMS(ctx, rec); dbErr != nil && ctx.Err() == nil {
+		w.logger.Warn("record outbound SMS into Gammu sentitems failed", "recipient", job.req.Recipient, "error", dbErr)
+	}
+
+	if err != nil {
+		w.recordModemError(ctx, "send_sms", err)
+		job.respCh <- workerSendResp{err: err}
+		return
+	}
+
+	w.consecutiveErrors = 0
+	w.statusMu.Lock()
+	w.status.ConsecutiveErrors = 0
+	w.statusMu.Unlock()
+
+	w.logger.Info("outbound SMS sent successfully",
+		"recipient", job.req.Recipient,
+		"parts", res.PartsCount,
+		"mr", res.MessageRef,
+		"duration", elapsed.String(),
+		"creator", job.req.CreatorID,
+	)
+
+	job.respCh <- workerSendResp{
+		outcome: SendSMSOutcome{
+			PhoneID:     w.cfg.PhoneID,
+			DeviceLabel: w.cfg.Label,
+			Port:        w.cfg.Port,
+			Recipient:   job.req.Recipient,
+			PartsCount:  res.PartsCount,
+			MessageRef:  res.MessageRef,
+			Duration:    elapsed,
+		},
 	}
 }
 
@@ -333,6 +486,9 @@ func (w *DeviceWorker) pollOnce(ctx context.Context) {
 	w.statusMu.Unlock()
 
 	readyMsgs := w.assembler.Process(groups, w.now())
+	w.statusMu.Lock()
+	w.status.PendingMultipart = w.assembler.PendingCount()
+	w.statusMu.Unlock()
 	for _, msg := range readyMsgs {
 		if ctx.Err() != nil {
 			return
@@ -401,6 +557,16 @@ func (w *DeviceWorker) heartbeatOnce(ctx context.Context) {
 	if info.IMEI != "" {
 		w.lastIMEI = info.IMEI
 	}
+	w.statusMu.Lock()
+	w.status.ConsecutiveErrors = 0
+	w.status.Signal = info.Signal
+	if info.NetName != "" {
+		w.status.NetName = info.NetName
+	}
+	if info.IMEI != "" {
+		w.status.IMEI = info.IMEI
+	}
+	w.statusMu.Unlock()
 
 	timeoutSec := int(w.cfg.HeartbeatInterval.Seconds()) * 3
 	if timeoutSec < 60 {
@@ -451,6 +617,7 @@ func (w *DeviceWorker) handleRuntimeDisconnect(ctx context.Context, reason strin
 	w.statusMu.Lock()
 	w.status.State = StateOffline
 	w.status.LastError = reason
+	w.status.Signal = -1
 	w.status.ReconnectCount++
 	w.statusMu.Unlock()
 

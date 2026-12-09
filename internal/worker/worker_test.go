@@ -89,8 +89,24 @@ type mockModem struct {
 	info        gammu.DeviceInfo
 	groups      []gammu.LinkedSMSGroup
 	pollErr     error
+	sendErr     error
+	sentCalls   []string
 	deletedLocs []int
 	closed      bool
+}
+
+func (m *mockModem) SendSMS(recipient, text string, _ time.Duration) (gammu.SendSMSResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sendErr != nil {
+		return gammu.SendSMSResult{}, m.sendErr
+	}
+	m.sentCalls = append(m.sentCalls, recipient+":"+text)
+	parts := 1
+	if len([]rune(text)) > 70 {
+		parts = 2
+	}
+	return gammu.SendSMSResult{PartsCount: parts, MessageRef: 77}, nil
 }
 
 func (m *mockModem) ReadDeviceInfo() (gammu.DeviceInfo, error) {
@@ -507,4 +523,127 @@ func TestDBFailurePreventsSIMDeletionAndConsecutiveErrorReconnect(t *testing.T) 
 
 	cancel()
 	<-done
+}
+
+// TestManagerSendSMSOnlineOfflineUnknownAndDisconnect verifies:
+// 1. Sending SMS via a specified online phone_id succeeds, records into sentitems, and returns parts/MR.
+// 2. Unknown phone_id and offline phone_id fail fast with descriptive errors.
+// 3. A disconnect error during SendSMS immediately closes the stale handle and triggers auto-reconnect.
+func TestManagerSendSMSOnlineOfflineUnknownAndDisconnect(t *testing.T) {
+	st := newMemStore()
+
+	var nodeMu sync.Mutex
+	nodes := map[string]NodeIdentity{
+		"/dev/ttyUSB0": {Dev: 1, Ino: 100},
+		// /dev/ttyUSB2 offline
+	}
+	inspector := func(path string) (NodeIdentity, error) {
+		nodeMu.Lock()
+		defer nodeMu.Unlock()
+		n, ok := nodes[path]
+		if !ok {
+			return NodeIdentity{}, os.ErrNotExist
+		}
+		return n, nil
+	}
+
+	var openCount atomic.Int32
+	modem1 := &mockModem{info: gammu.DeviceInfo{IMEI: "IMEI-SEND-1", Signal: 88, NetName: "CMCC"}}
+	modem2 := &mockModem{info: gammu.DeviceInfo{IMEI: "IMEI-SEND-1", Signal: 91, NetName: "CMCC"}}
+
+	factory := &mockFactory{
+		openFn: func(opts gammu.OpenOptions) (gammu.Modem, error) {
+			if openCount.Add(1) == 1 {
+				return modem1, nil
+			}
+			return modem2, nil
+		},
+	}
+
+	cfg := &config.Config{
+		Service: config.ServiceConfig{StartupCheckTimeout: 100 * time.Millisecond},
+		Devices: []config.DeviceConfig{
+			{
+				PhoneID:              "sim1",
+				Label:                "主卡",
+				Port:                 "/dev/ttyUSB0",
+				Connection:           "at115200",
+				PollInterval:         25 * time.Millisecond,
+				HeartbeatInterval:    200 * time.Millisecond,
+				ReconnectBackoff:     20 * time.Millisecond,
+				MaxReconnectBackoff:  50 * time.Millisecond,
+				MaxConsecutiveErrors: 2,
+				MultipartTimeout:     time.Second,
+				SendTimeout:          5 * time.Second,
+			},
+			{
+				PhoneID:              "sim2",
+				Label:                "副卡",
+				Port:                 "/dev/ttyUSB2",
+				Connection:           "at115200",
+				PollInterval:         25 * time.Millisecond,
+				HeartbeatInterval:    200 * time.Millisecond,
+				ReconnectBackoff:     20 * time.Millisecond,
+				MaxReconnectBackoff:  50 * time.Millisecond,
+				MaxConsecutiveErrors: 2,
+				MultipartTimeout:     time.Second,
+				SendTimeout:          5 * time.Second,
+			},
+		},
+	}
+
+	mgr := NewManager(cfg, factory, st, nil, WorkerOptions{
+		EnqueueSMSPush:     true,
+		NotifyDeviceEvents: false,
+		NodeInspector:      inspector,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+
+	waitUntil(t, 2*time.Second, func() bool {
+		snaps := mgr.Snapshots()
+		return len(snaps) == 2 && snaps[0].State == StateOnline && snaps[1].State == StateOffline
+	}, "sim1 online and sim2 offline")
+
+	// 1. Send SMS through online sim1
+	outcome, err := mgr.SendSMS(ctx, "sim1", "+8613800138000", "你好，测试发送", "telegram:chat=1")
+	if err != nil {
+		t.Fatalf("Manager.SendSMS(sim1) failed: %v", err)
+	}
+	if outcome.PartsCount != 1 || outcome.MessageRef != 77 || outcome.PhoneID != "sim1" {
+		t.Fatalf("unexpected SendSMS outcome: %+v", outcome)
+	}
+	st.mu.Lock()
+	if len(st.sentSMS) != 1 || !st.sentSMS[0].Success || st.sentSMS[0].DestinationNumber != "+8613800138000" {
+		t.Fatalf("expected sentSMS archived, got %+v", st.sentSMS)
+	}
+	st.mu.Unlock()
+
+	// 2. Send SMS through unknown device -> error lists valid IDs
+	if _, err := mgr.SendSMS(ctx, "sim99", "10086", "hi", "tg"); err == nil || !strings.Contains(err.Error(), "sim1") {
+		t.Fatalf("expected unknown device error listing sim1, got %v", err)
+	}
+
+	// 3. Send SMS through offline sim2 -> fast error
+	if _, err := mgr.SendSMS(ctx, "sim2", "10086", "hi", "tg"); err == nil || !strings.Contains(err.Error(), "当前不在线") {
+		t.Fatalf("expected offline device error, got %v", err)
+	}
+
+	// 4. Inject disconnect error during SendSMS on sim1 -> triggers disconnect & reconnect to modem2
+	modem1.mu.Lock()
+	modem1.sendErr = &gammu.ModemError{Op: "send_sms", Message: "device write error", Category: gammu.ErrCategoryDisconnect}
+	modem1.mu.Unlock()
+
+	if _, err := mgr.SendSMS(ctx, "sim1", "10086", "trigger disconnect", "tg"); err == nil {
+		t.Fatalf("expected error on simulated disconnect during SendSMS")
+	}
+
+	waitUntil(t, 2*time.Second, func() bool {
+		return openCount.Load() >= 2 && mgr.Snapshots()[0].State == StateOnline
+	}, "sim1 reconnected after disconnect error during SendSMS")
+
+	cancel()
+	mgr.Wait()
 }
