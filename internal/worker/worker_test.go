@@ -1,0 +1,498 @@
+package worker
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/luuray/gammu_go/internal/config"
+	"github.com/luuray/gammu_go/internal/gammu"
+	"github.com/luuray/gammu_go/internal/store"
+)
+
+type memStore struct {
+	mu           sync.Mutex
+	savedSMS     []store.IncomingSMSRecord
+	alerts       []store.DeviceAlertRecord
+	onlineCalls  map[string]int
+	offlineCalls map[string]int
+	failNextSave atomic.Bool
+}
+
+func newMemStore() *memStore {
+	return &memStore{
+		onlineCalls:  make(map[string]int),
+		offlineCalls: make(map[string]int),
+	}
+}
+
+func (m *memStore) SaveIncomingSMS(_ context.Context, rec store.IncomingSMSRecord) (int64, int64, error) {
+	if m.failNextSave.CompareAndSwap(true, false) {
+		return 0, 0, errors.New("simulated mysql timeout")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.savedSMS = append(m.savedSMS, rec)
+	id := int64(len(m.savedSMS))
+	return id, id * 10, nil
+}
+
+func (m *memStore) UpsertPhoneOnline(_ context.Context, st store.PhoneStatus) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onlineCalls[st.PhoneID]++
+	return nil
+}
+
+func (m *memStore) MarkPhoneOffline(_ context.Context, phoneID, _ string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.offlineCalls[phoneID]++
+	return nil
+}
+
+func (m *memStore) EnqueueDeviceAlert(_ context.Context, alert store.DeviceAlertRecord) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.alerts = append(m.alerts, alert)
+	return int64(len(m.alerts)), nil
+}
+
+func (m *memStore) FetchPendingNotifications(context.Context, int) ([]store.NotificationTask, error) {
+	return nil, nil
+}
+func (m *memStore) MarkNotificationSent(context.Context, int64, int64) error { return nil }
+func (m *memStore) MarkNotificationRetry(context.Context, int64, time.Time, string, bool) error {
+	return nil
+}
+func (m *memStore) Close() error { return nil }
+
+type mockModem struct {
+	mu          sync.Mutex
+	info        gammu.DeviceInfo
+	groups      []gammu.LinkedSMSGroup
+	pollErr     error
+	deletedLocs []int
+	closed      bool
+}
+
+func (m *mockModem) ReadDeviceInfo() (gammu.DeviceInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.info, nil
+}
+
+func (m *mockModem) PollSMSGroups() ([]gammu.LinkedSMSGroup, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pollErr != nil {
+		return nil, m.pollErr
+	}
+	out := make([]gammu.LinkedSMSGroup, len(m.groups))
+	copy(out, m.groups)
+	return out, nil
+}
+
+func (m *mockModem) DeleteSMSLocation(loc int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.deletedLocs = append(m.deletedLocs, loc)
+	var remaining []gammu.LinkedSMSGroup
+	for _, g := range m.groups {
+		var parts []gammu.RawSMSPart
+		for _, p := range g.Parts {
+			if p.Location != loc {
+				parts = append(parts, p)
+			}
+		}
+		if len(parts) > 0 {
+			g.Parts = parts
+			remaining = append(remaining, g)
+		}
+	}
+	m.groups = remaining
+	return nil
+}
+
+func (m *mockModem) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.closed = true
+	return nil
+}
+
+type mockFactory struct {
+	mu      sync.Mutex
+	openFn  func(opts gammu.OpenOptions) (gammu.Modem, error)
+	opened  map[string]int
+	created []*mockModem
+}
+
+func (f *mockFactory) Open(opts gammu.OpenOptions) (gammu.Modem, error) {
+	f.mu.Lock()
+	if f.opened == nil {
+		f.opened = make(map[string]int)
+	}
+	f.opened[opts.Port]++
+	fn := f.openFn
+	f.mu.Unlock()
+	m, err := fn(opts)
+	if err == nil {
+		if mm, ok := m.(*mockModem); ok {
+			f.mu.Lock()
+			f.created = append(f.created, mm)
+			f.mu.Unlock()
+		}
+	}
+	return m, err
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for condition: %s", msg)
+}
+
+// TestStartupPartialTTYFailureAndLaterRecovery verifies:
+// 1. When 1 of 2 TTYs is missing at startup, the daemon still starts cleanly and the healthy TTY receives SMS.
+// 2. Manager emits a startup degraded alert for the missing TTY.
+// 3. When the missing TTY appears later, its worker auto-connects, sends a recovery alert, and drains offline SMS.
+func TestStartupPartialTTYFailureAndLaterRecovery(t *testing.T) {
+	st := newMemStore()
+
+	var nodeMu sync.Mutex
+	nodes := map[string]NodeIdentity{
+		"/dev/ttyUSB0": {Dev: 1, Ino: 100},
+		// /dev/ttyUSB2 intentionally missing at startup!
+	}
+
+	inspector := func(path string) (NodeIdentity, error) {
+		nodeMu.Lock()
+		defer nodeMu.Unlock()
+		n, ok := nodes[path]
+		if !ok {
+			return NodeIdentity{}, os.ErrNotExist
+		}
+		return n, nil
+	}
+
+	modem0 := &mockModem{
+		info: gammu.DeviceInfo{IMEI: "IMEI-0", Signal: 90, NetName: "CMCC"},
+		groups: []gammu.LinkedSMSGroup{
+			{
+				DecodedText: "健康端口短信",
+				Parts:       []gammu.RawSMSPart{{Location: 1, SenderNumber: "10086", Text: "健康端口短信"}},
+			},
+		},
+	}
+	modem2 := &mockModem{
+		info: gammu.DeviceInfo{IMEI: "IMEI-2", Signal: 80, NetName: "CUCC"},
+		groups: []gammu.LinkedSMSGroup{
+			{
+				DecodedText: "离线期间到达的短信",
+				Parts:       []gammu.RawSMSPart{{Location: 5, SenderNumber: "10010", Text: "离线期间到达的短信"}},
+			},
+		},
+	}
+
+	factory := &mockFactory{
+		openFn: func(opts gammu.OpenOptions) (gammu.Modem, error) {
+			if opts.Port == "/dev/ttyUSB0" {
+				return modem0, nil
+			}
+			return modem2, nil
+		},
+	}
+
+	cfg := &config.Config{
+		Service: config.ServiceConfig{StartupCheckTimeout: 200 * time.Millisecond},
+		Devices: []config.DeviceConfig{
+			{
+				PhoneID:              "sim1",
+				Label:                "主卡",
+				Port:                 "/dev/ttyUSB0",
+				Connection:           "at115200",
+				PollInterval:         25 * time.Millisecond,
+				HeartbeatInterval:    200 * time.Millisecond,
+				ReconnectBackoff:     25 * time.Millisecond,
+				MaxReconnectBackoff:  50 * time.Millisecond,
+				MaxConsecutiveErrors: 3,
+				MultipartTimeout:     time.Second,
+			},
+			{
+				PhoneID:              "sim2",
+				Label:                "副卡",
+				Port:                 "/dev/ttyUSB2",
+				Connection:           "at115200",
+				PollInterval:         25 * time.Millisecond,
+				HeartbeatInterval:    200 * time.Millisecond,
+				ReconnectBackoff:     25 * time.Millisecond,
+				MaxReconnectBackoff:  50 * time.Millisecond,
+				MaxConsecutiveErrors: 3,
+				MultipartTimeout:     time.Second,
+			},
+		},
+	}
+
+	mgr := NewManager(cfg, factory, st, nil, WorkerOptions{
+		EnqueueSMSPush:      true,
+		NotifyDeviceEvents:  true,
+		DeviceAlertCooldown: 10 * time.Millisecond,
+		NodeInspector:       inspector,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+
+	// 1. Healthy sim1 receives its SMS immediately AND startup degraded alert is emitted for sim2.
+	waitUntil(t, 2*time.Second, func() bool {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return len(st.savedSMS) == 1 && len(st.alerts) >= 1
+	}, "sim1 SMS saved and startup degraded alert enqueued")
+
+	st.mu.Lock()
+	if st.savedSMS[0].PhoneID != "sim1" || st.savedSMS[0].FullText != "健康端口短信" {
+		t.Fatalf("unexpected sim1 SMS: %+v", st.savedSMS[0])
+	}
+	if !strings.Contains(st.alerts[0].Content, "未能成功监听") || !strings.Contains(st.alerts[0].Content, "/dev/ttyUSB2") {
+		t.Fatalf("unexpected startup degraded alert content: %s", st.alerts[0].Content)
+	}
+	st.mu.Unlock()
+
+	// 2. Plug in /dev/ttyUSB2 later -> sim2 auto-connects, sends recovery alert, and drains offline SMS!
+	nodeMu.Lock()
+	nodes["/dev/ttyUSB2"] = NodeIdentity{Dev: 1, Ino: 200}
+	nodeMu.Unlock()
+
+	waitUntil(t, 2*time.Second, func() bool {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return len(st.savedSMS) == 2 && len(st.alerts) >= 2
+	}, "sim2 recovered and drained offline SMS")
+
+	cancel()
+	mgr.Wait()
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.savedSMS[1].PhoneID != "sim2" || st.savedSMS[1].FullText != "离线期间到达的短信" {
+		t.Fatalf("unexpected recovered sim2 SMS: %+v", st.savedSMS[1])
+	}
+	foundRecovery := false
+	for _, a := range st.alerts {
+		if a.PhoneID == "sim2" && strings.Contains(a.Content, "恢复连接") {
+			foundRecovery = true
+		}
+	}
+	if !foundRecovery {
+		t.Fatalf("expected recovery alert for sim2, got alerts=%+v", st.alerts)
+	}
+}
+
+// TestRuntimeDisconnectByInodeChangeAndAutoReconnect verifies that when a USB TTY
+// drops and re-enumerates with a new (Dev, Ino), the worker detects it immediately,
+// closes the stale modem handle, marks phones offline, reconnects, and resumes polling.
+func TestRuntimeDisconnectByInodeChangeAndAutoReconnect(t *testing.T) {
+	st := newMemStore()
+
+	var nodeMu sync.Mutex
+	curNode := NodeIdentity{Dev: 1, Ino: 500}
+	nodePresent := true
+
+	inspector := func(path string) (NodeIdentity, error) {
+		nodeMu.Lock()
+		defer nodeMu.Unlock()
+		if !nodePresent {
+			return NodeIdentity{}, os.ErrNotExist
+		}
+		return curNode, nil
+	}
+
+	var openCount atomic.Int32
+	modemFirst := &mockModem{info: gammu.DeviceInfo{IMEI: "IMEI-HOTPLUG", Signal: 85}}
+	modemSecond := &mockModem{
+		info: gammu.DeviceInfo{IMEI: "IMEI-HOTPLUG", Signal: 92},
+		groups: []gammu.LinkedSMSGroup{
+			{
+				DecodedText: "重连后的新短信",
+				Parts:       []gammu.RawSMSPart{{Location: 7, SenderNumber: "95555", Text: "重连后的新短信"}},
+			},
+		},
+	}
+
+	factory := &mockFactory{
+		openFn: func(opts gammu.OpenOptions) (gammu.Modem, error) {
+			if openCount.Add(1) == 1 {
+				return modemFirst, nil
+			}
+			return modemSecond, nil
+		},
+	}
+
+	devCfg := config.DeviceConfig{
+		PhoneID:              "sim_hotplug",
+		Label:                "热插拔测试卡",
+		Port:                 "/dev/serial/by-id/usb-test-modem",
+		Connection:           "at115200",
+		PollInterval:         20 * time.Millisecond,
+		HeartbeatInterval:    100 * time.Millisecond,
+		ReconnectBackoff:     20 * time.Millisecond,
+		MaxReconnectBackoff:  50 * time.Millisecond,
+		MaxConsecutiveErrors: 2,
+		MultipartTimeout:     time.Second,
+	}
+
+	w := NewDeviceWorker(devCfg, factory, st, nil, WorkerOptions{
+		EnqueueSMSPush:      true,
+		NotifyDeviceEvents:  true,
+		DeviceAlertCooldown: 10 * time.Millisecond,
+		NodeInspector:       inspector,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Run(ctx)
+	}()
+
+	// Wait until initially online.
+	waitUntil(t, 2*time.Second, func() bool {
+		return w.Snapshot().State == StateOnline
+	}, "worker initially online")
+
+	// Simulate USB momentary drop & re-enumeration (new Ino 501).
+	nodeMu.Lock()
+	curNode = NodeIdentity{Dev: 1, Ino: 501}
+	nodeMu.Unlock()
+
+	// Worker must close modemFirst, mark phone offline, open modemSecond, and ingest new SMS.
+	waitUntil(t, 2*time.Second, func() bool {
+		modemFirst.mu.Lock()
+		firstClosed := modemFirst.closed
+		modemFirst.mu.Unlock()
+
+		st.mu.Lock()
+		saved := len(st.savedSMS)
+		offlineCount := st.offlineCalls["sim_hotplug"]
+		st.mu.Unlock()
+
+		return firstClosed && offlineCount >= 1 && saved == 1
+	}, "stale handle closed, offline recorded, reconnected and received SMS")
+
+	cancel()
+	<-done
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.savedSMS[0].FullText != "重连后的新短信" {
+		t.Fatalf("unexpected SMS after reconnect: %+v", st.savedSMS[0])
+	}
+	var sawDisconnect, sawRecover bool
+	for _, a := range st.alerts {
+		if strings.Contains(a.Content, "串口连接已断开") {
+			sawDisconnect = true
+		}
+		if strings.Contains(a.Content, "恢复连接") {
+			sawRecover = true
+		}
+	}
+	if !sawDisconnect || !sawRecover {
+		t.Fatalf("expected both disconnect and recovery alerts, got %+v", st.alerts)
+	}
+}
+
+// TestDBFailurePreventsSIMDeletionAndConsecutiveErrorReconnect verifies:
+// 1. If MySQL SaveIncomingSMS fails, the SMS slot is NOT deleted from SIM and succeeds on the next poll.
+// 2. Consecutive transient AT errors reach MaxConsecutiveErrors and trigger full modem close & reconnect.
+func TestDBFailurePreventsSIMDeletionAndConsecutiveErrorReconnect(t *testing.T) {
+	st := newMemStore()
+	st.failNextSave.Store(true)
+
+	modem1 := &mockModem{
+		info: gammu.DeviceInfo{IMEI: "IMEI-RETRY"},
+		groups: []gammu.LinkedSMSGroup{
+			{
+				DecodedText: "不能丢失的验证码",
+				Parts:       []gammu.RawSMSPart{{Location: 3, SenderNumber: "10086", Text: "不能丢失的验证码"}},
+			},
+		},
+	}
+	modem2 := &mockModem{info: gammu.DeviceInfo{IMEI: "IMEI-RETRY"}}
+
+	var opens atomic.Int32
+	factory := &mockFactory{
+		openFn: func(opts gammu.OpenOptions) (gammu.Modem, error) {
+			if opens.Add(1) == 1 {
+				return modem1, nil
+			}
+			return modem2, nil
+		},
+	}
+
+	devCfg := config.DeviceConfig{
+		PhoneID:              "sim_safe",
+		Label:                "安全测试",
+		Port:                 "/dev/ttyUSB9",
+		Connection:           "at115200",
+		PollInterval:         20 * time.Millisecond,
+		HeartbeatInterval:    200 * time.Millisecond,
+		ReconnectBackoff:     20 * time.Millisecond,
+		MaxReconnectBackoff:  50 * time.Millisecond,
+		MaxConsecutiveErrors: 2,
+		MultipartTimeout:     time.Second,
+	}
+
+	w := NewDeviceWorker(devCfg, factory, st, nil, WorkerOptions{
+		EnqueueSMSPush:     true,
+		NotifyDeviceEvents: false,
+		NodeInspector: func(string) (NodeIdentity, error) {
+			return NodeIdentity{Dev: 1, Ino: 999}, nil
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Run(ctx)
+	}()
+
+	// First save fails -> slot 3 stays on SIM -> second poll saves & deletes slot 3.
+	waitUntil(t, 2*time.Second, func() bool {
+		st.mu.Lock()
+		saved := len(st.savedSMS)
+		st.mu.Unlock()
+		modem1.mu.Lock()
+		deleted := len(modem1.deletedLocs)
+		modem1.mu.Unlock()
+		return saved == 1 && deleted == 1
+	}, "SMS retried after DB error and deleted only after commit")
+
+	// Now inject transient AT timeout errors -> after 2 consecutive errors worker must close modem1 & open modem2.
+	modem1.mu.Lock()
+	modem1.pollErr = &gammu.ModemError{Op: "poll_sms", Message: "AT timeout", Category: gammu.ErrCategoryTransient}
+	modem1.mu.Unlock()
+
+	waitUntil(t, 2*time.Second, func() bool {
+		return opens.Load() >= 2 && w.Snapshot().State == StateOnline
+	}, "consecutive transient errors triggered modem reconnect")
+
+	cancel()
+	<-done
+}

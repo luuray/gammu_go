@@ -1,0 +1,449 @@
+//go:build linux && cgo
+
+#include "cgo_bridge.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static char *gammu_unicode_to_utf8_alloc(const unsigned char *unicode_str) {
+    if (unicode_str == NULL) {
+        return strdup("");
+    }
+    size_t ulen = UnicodeLength(unicode_str);
+    size_t buf_size = (ulen * 4) + 8;
+    char *out = (char *)calloc(1, buf_size);
+    if (out == NULL) {
+        return NULL;
+    }
+    EncodeUTF8(out, unicode_str);
+    return out;
+}
+
+static void gammu_map_coding(GSM_Coding_Type coding, char *dst, size_t dst_len) {
+    switch (coding) {
+        case SMS_Coding_Unicode_No_Compression:
+            snprintf(dst, dst_len, "%s", "Unicode_No_Compression");
+            break;
+        case SMS_Coding_Unicode_Compression:
+            snprintf(dst, dst_len, "%s", "Unicode_Compression");
+            break;
+        case SMS_Coding_Default_No_Compression:
+            snprintf(dst, dst_len, "%s", "Default_No_Compression");
+            break;
+        case SMS_Coding_Default_Compression:
+            snprintf(dst, dst_len, "%s", "Default_Compression");
+            break;
+        case SMS_Coding_8bit:
+            snprintf(dst, dst_len, "%s", "8bit");
+            break;
+        default:
+            snprintf(dst, dst_len, "%s", "Default_No_Compression");
+            break;
+    }
+}
+
+void gammu_go_global_init(void) {
+    GSM_InitLocales(NULL);
+}
+
+GSM_Error gammu_go_open(const char *device, const char *connection, const char *model, int debug_enabled, GSM_StateMachine **out_sm) {
+    if (out_sm == NULL || device == NULL || connection == NULL) {
+        return ERR_UNKNOWN;
+    }
+    *out_sm = NULL;
+
+    GSM_StateMachine *s = GSM_AllocStateMachine();
+    if (s == NULL) {
+        return ERR_MOREMEMORY;
+    }
+
+    /* Keep debug state strictly isolated per state machine to avoid global races across TTY workers. */
+    GSM_Debug_Info *di = GSM_GetDebug(s);
+    if (di != NULL) {
+        di->use_global = FALSE;
+        if (debug_enabled) {
+            GSM_SetDebugFileDescriptor(stderr, FALSE, di);
+            GSM_SetDebugLevel("textalldate", di);
+        } else {
+            GSM_SetDebugLevel("nothing", di);
+        }
+    }
+
+    GSM_Config *cfg = GSM_GetConfig(s, 0);
+    if (cfg == NULL) {
+        GSM_FreeStateMachine(s);
+        return ERR_UNKNOWN;
+    }
+
+    free(cfg->Device);
+    cfg->Device = strdup(device);
+    free(cfg->Connection);
+    cfg->Connection = strdup(connection);
+    if (cfg->Device == NULL || cfg->Connection == NULL) {
+        GSM_FreeStateMachine(s);
+        return ERR_MOREMEMORY;
+    }
+
+    if (model != NULL && model[0] != '\0') {
+        snprintf(cfg->Model, sizeof(cfg->Model), "%s", model);
+    } else {
+        cfg->Model[0] = '\0';
+    }
+
+    GSM_SetConfigNum(s, 1);
+
+    GSM_Error err = GSM_InitConnection(s, 1);
+    if (err != ERR_NONE) {
+        if (GSM_IsConnected(s)) {
+            GSM_TerminateConnection(s);
+        }
+        GSM_FreeStateMachine(s);
+        return err;
+    }
+
+    *out_sm = s;
+    return ERR_NONE;
+}
+
+void gammu_go_close(GSM_StateMachine *s) {
+    if (s == NULL) {
+        return;
+    }
+    if (GSM_IsConnected(s)) {
+        GSM_TerminateConnection(s);
+    }
+    GSM_FreeStateMachine(s);
+}
+
+int gammu_go_is_disconnect_error(GSM_Error err) {
+    switch (err) {
+        case ERR_DEVICENOTEXIST:
+        case ERR_DEVICEOPENERROR:
+        case ERR_DEVICELOCKED:
+        case ERR_DEVICEREADERROR:
+        case ERR_DEVICEWRITEERROR:
+        case ERR_DEVICEPARITY:
+        case ERR_DEVICENOTWORK:
+        case ERR_DEVICENOPERMISSION:
+        case ERR_NOTCONNECTED:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+const char *gammu_go_error_string(GSM_Error err) {
+    return GSM_ErrorString(err);
+}
+
+GSM_Error gammu_go_read_info(GSM_StateMachine *s, gammu_device_info_t *out_info) {
+    if (s == NULL || out_info == NULL) {
+        return ERR_NOTCONNECTED;
+    }
+    memset(out_info, 0, sizeof(*out_info));
+    out_info->battery_percent = -1;
+    out_info->signal_percent = -1;
+
+    GSM_Error err = GSM_GetIMEI(s, out_info->imei);
+    if (err != ERR_NONE && gammu_go_is_disconnect_error(err)) {
+        return err;
+    }
+
+    err = GSM_GetSIMIMSI(s, out_info->imsi);
+    if (err != ERR_NONE && gammu_go_is_disconnect_error(err)) {
+        return err;
+    }
+
+    GSM_SignalQuality sig;
+    memset(&sig, 0, sizeof(sig));
+    err = GSM_GetSignalQuality(s, &sig);
+    if (err == ERR_NONE) {
+        out_info->signal_percent = sig.SignalPercent;
+    } else if (gammu_go_is_disconnect_error(err)) {
+        return err;
+    }
+
+    GSM_BatteryCharge bat;
+    memset(&bat, 0, sizeof(bat));
+    err = GSM_GetBatteryCharge(s, &bat);
+    if (err == ERR_NONE) {
+        out_info->battery_percent = bat.BatteryPercent;
+    } else if (gammu_go_is_disconnect_error(err)) {
+        return err;
+    }
+
+    GSM_NetworkInfo net;
+    memset(&net, 0, sizeof(net));
+    err = GSM_GetNetworkInfo(s, &net);
+    if (err == ERR_NONE) {
+        snprintf(out_info->net_code, sizeof(out_info->net_code), "%s", net.NetworkCode);
+        const unsigned char *net_name_u = GSM_GetNetworkName(net.NetworkCode);
+        if (net_name_u != NULL) {
+            char *utf8_name = gammu_unicode_to_utf8_alloc(net_name_u);
+            if (utf8_name != NULL) {
+                snprintf(out_info->net_name, sizeof(out_info->net_name), "%s", utf8_name);
+                free(utf8_name);
+            }
+        }
+    } else if (gammu_go_is_disconnect_error(err)) {
+        return err;
+    }
+
+    return ERR_NONE;
+}
+
+static char *gammu_decode_group_text(GSM_StateMachine *s, GSM_MultiSMSMessage *grp) {
+    GSM_MultiPartSMSInfo mp_info;
+    memset(&mp_info, 0, sizeof(mp_info));
+
+    size_t cap = 512;
+    size_t len = 0;
+    char *acc = (char *)calloc(1, cap);
+    if (acc == NULL) {
+        return NULL;
+    }
+
+    gboolean decoded = GSM_DecodeMultiPartSMS(GSM_GetDI(s), &mp_info, grp, TRUE);
+    if (decoded && mp_info.EntriesNum > 0) {
+        for (int i = 0; i < mp_info.EntriesNum; i++) {
+            if (mp_info.Entries[i].Buffer != NULL) {
+                char *chunk = gammu_unicode_to_utf8_alloc(mp_info.Entries[i].Buffer);
+                if (chunk != NULL) {
+                    size_t clen = strlen(chunk);
+                    if (len + clen + 1 > cap) {
+                        cap = (len + clen + 1) * 2;
+                        char *grown = (char *)realloc(acc, cap);
+                        if (grown == NULL) {
+                            free(chunk);
+                            GSM_FreeMultiPartSMSInfo(&mp_info);
+                            free(acc);
+                            return NULL;
+                        }
+                        acc = grown;
+                    }
+                    memcpy(acc + len, chunk, clen);
+                    len += clen;
+                    acc[len] = '\0';
+                    free(chunk);
+                }
+            }
+        }
+        GSM_FreeMultiPartSMSInfo(&mp_info);
+        if (len > 0) {
+            return acc;
+        }
+    } else {
+        GSM_FreeMultiPartSMSInfo(&mp_info);
+    }
+
+    /* Fallback: concatenate each part's decoded Text directly */
+    for (int i = 0; i < grp->Number; i++) {
+        char *chunk = gammu_unicode_to_utf8_alloc(grp->SMS[i].Text);
+        if (chunk != NULL) {
+            size_t clen = strlen(chunk);
+            if (len + clen + 1 > cap) {
+                cap = (len + clen + 1) * 2;
+                char *grown = (char *)realloc(acc, cap);
+                if (grown == NULL) {
+                    free(chunk);
+                    free(acc);
+                    return NULL;
+                }
+                acc = grown;
+            }
+            memcpy(acc + len, chunk, clen);
+            len += clen;
+            acc[len] = '\0';
+            free(chunk);
+        }
+    }
+    return acc;
+}
+
+GSM_Error gammu_go_poll_sms(GSM_StateMachine *s, gammu_sms_batch_t *out_batch) {
+    if (s == NULL || out_batch == NULL) {
+        return ERR_NOTCONNECTED;
+    }
+    memset(out_batch, 0, sizeof(*out_batch));
+
+    int raw_cap = 32;
+    int raw_count = 0;
+    GSM_MultiSMSMessage **raw_list = (GSM_MultiSMSMessage **)calloc((size_t)(raw_cap + 1), sizeof(GSM_MultiSMSMessage *));
+    if (raw_list == NULL) {
+        return ERR_MOREMEMORY;
+    }
+
+    gboolean start = TRUE;
+    GSM_Error err = ERR_NONE;
+
+    while (TRUE) {
+        GSM_MultiSMSMessage *sms = (GSM_MultiSMSMessage *)calloc(1, sizeof(GSM_MultiSMSMessage));
+        if (sms == NULL) {
+            err = ERR_MOREMEMORY;
+            break;
+        }
+
+        err = GSM_GetNextSMS(s, sms, start);
+        start = FALSE;
+
+        if (err == ERR_EMPTY) {
+            free(sms);
+            err = ERR_NONE;
+            break;
+        }
+        if (err != ERR_NONE) {
+            free(sms);
+            break;
+        }
+
+        /* Only collect incoming SMS_Deliver messages; skip drafts (SMS_Submit) and status reports. */
+        if (sms->Number <= 0 || sms->SMS[0].PDU != SMS_Deliver) {
+            free(sms);
+            continue;
+        }
+
+        if (raw_count >= raw_cap) {
+            int new_cap = raw_cap * 2;
+            GSM_MultiSMSMessage **grown = (GSM_MultiSMSMessage **)realloc(raw_list, (size_t)(new_cap + 1) * sizeof(GSM_MultiSMSMessage *));
+            if (grown == NULL) {
+                free(sms);
+                err = ERR_MOREMEMORY;
+                break;
+            }
+            raw_list = grown;
+            raw_cap = new_cap;
+        }
+        raw_list[raw_count++] = sms;
+        raw_list[raw_count] = NULL;
+    }
+
+    if (err != ERR_NONE || raw_count == 0) {
+        for (int i = 0; i < raw_count; i++) {
+            free(raw_list[i]);
+        }
+        free(raw_list);
+        return err;
+    }
+
+    GSM_MultiSMSMessage **linked = (GSM_MultiSMSMessage **)calloc((size_t)(raw_count + 1), sizeof(GSM_MultiSMSMessage *));
+    if (linked == NULL) {
+        for (int i = 0; i < raw_count; i++) {
+            free(raw_list[i]);
+        }
+        free(raw_list);
+        return ERR_MOREMEMORY;
+    }
+
+    err = GSM_LinkSMS(GSM_GetDI(s), raw_list, linked, TRUE);
+    if (err != ERR_NONE) {
+        for (int i = 0; i < raw_count; i++) {
+            free(raw_list[i]);
+        }
+        free(raw_list);
+        free(linked);
+        return err;
+    }
+
+    int group_count = 0;
+    while (linked[group_count] != NULL) {
+        group_count++;
+    }
+
+    out_batch->groups = (gammu_sms_group_t *)calloc((size_t)group_count, sizeof(gammu_sms_group_t));
+    if (out_batch->groups == NULL) {
+        err = ERR_MOREMEMORY;
+    } else {
+        out_batch->group_count = group_count;
+        for (int g = 0; g < group_count; g++) {
+            GSM_MultiSMSMessage *src = linked[g];
+            gammu_sms_group_t *dst = &out_batch->groups[g];
+            dst->decoded_text = gammu_decode_group_text(s, src);
+            dst->part_count = src->Number;
+            if (src->Number > 0) {
+                dst->parts = (gammu_sms_part_t *)calloc((size_t)src->Number, sizeof(gammu_sms_part_t));
+                if (dst->parts == NULL) {
+                    err = ERR_MOREMEMORY;
+                    break;
+                }
+                for (int p = 0; p < src->Number; p++) {
+                    GSM_SMSMessage *m = &src->SMS[p];
+                    gammu_sms_part_t *dp = &dst->parts[p];
+                    dp->location = m->Location;
+                    dp->folder = m->Folder;
+                    dp->sender = gammu_unicode_to_utf8_alloc(m->Number);
+                    dp->smsc = gammu_unicode_to_utf8_alloc(m->SMSC.Number);
+                    dp->year = m->DateTime.Year;
+                    dp->month = m->DateTime.Month;
+                    dp->day = m->DateTime.Day;
+                    dp->hour = m->DateTime.Hour;
+                    dp->minute = m->DateTime.Minute;
+                    dp->second = m->DateTime.Second;
+                    dp->sms_class = m->Class;
+                    gammu_map_coding(m->Coding, dp->coding, sizeof(dp->coding));
+                    if (m->UDH.Type != UDH_NoUDH) {
+                        dp->has_udh = 1;
+                        dp->udh_len = m->UDH.Length;
+                        if (dp->udh_len > GSM_MAX_UDH_LENGTH) {
+                            dp->udh_len = GSM_MAX_UDH_LENGTH;
+                        }
+                        if (dp->udh_len > 0) {
+                            memcpy(dp->udh, m->UDH.Text, (size_t)dp->udh_len);
+                        }
+                        dp->udh_ref = (m->UDH.ID16bit >= 0) ? m->UDH.ID16bit : m->UDH.ID8bit;
+                        dp->part_number = m->UDH.PartNumber;
+                        dp->all_parts = m->UDH.AllParts;
+                    }
+                    dp->text = gammu_unicode_to_utf8_alloc(m->Text);
+                }
+            }
+        }
+    }
+
+    for (int i = 0; i < group_count; i++) {
+        free(linked[i]);
+    }
+    free(linked);
+    for (int i = 0; i < raw_count; i++) {
+        free(raw_list[i]);
+    }
+    free(raw_list);
+
+    if (err != ERR_NONE) {
+        gammu_go_free_sms_batch(out_batch);
+    }
+    return err;
+}
+
+void gammu_go_free_sms_batch(gammu_sms_batch_t *batch) {
+    if (batch == NULL || batch->groups == NULL) {
+        return;
+    }
+    for (int g = 0; g < batch->group_count; g++) {
+        gammu_sms_group_t *grp = &batch->groups[g];
+        free(grp->decoded_text);
+        if (grp->parts != NULL) {
+            for (int p = 0; p < grp->part_count; p++) {
+                free(grp->parts[p].sender);
+                free(grp->parts[p].smsc);
+                free(grp->parts[p].text);
+            }
+            free(grp->parts);
+        }
+    }
+    free(batch->groups);
+    batch->groups = NULL;
+    batch->group_count = 0;
+}
+
+GSM_Error gammu_go_delete_sms(GSM_StateMachine *s, int location) {
+    if (s == NULL) {
+        return ERR_NOTCONNECTED;
+    }
+    GSM_SMSMessage del;
+    memset(&del, 0, sizeof(del));
+    /* Folder = 0 instructs libgammu AT driver to use flat memory Location indexing. */
+    del.Folder = 0;
+    del.Location = location;
+    return GSM_DeleteSMS(s, &del);
+}
