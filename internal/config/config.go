@@ -1,0 +1,310 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	InboxModeMerged   = "merged"
+	InboxModeRawParts = "raw_parts"
+)
+
+// Config represents the complete runtime configuration for gammu-smsd-go.
+type Config struct {
+	Log      LogConfig      `yaml:"log"`
+	Service  ServiceConfig  `yaml:"service"`
+	Devices  []DeviceConfig `yaml:"devices"`
+	MySQL    MySQLConfig    `yaml:"mysql"`
+	Telegram TelegramConfig `yaml:"telegram"`
+}
+
+// LogConfig configures structured logging and libgammu debug output.
+type LogConfig struct {
+	Level      string `yaml:"level"`
+	GammuDebug bool   `yaml:"gammu_debug"`
+}
+
+// ServiceConfig controls top-level daemon lifecycle parameters.
+type ServiceConfig struct {
+	// StartupCheckTimeout bounds how long the daemon waits after boot before emitting
+	// a consolidated summary / alert for any TTYs that failed initial connection.
+	// Workers are never blocked by this timeout and continue reconnecting in the background.
+	StartupCheckTimeout time.Duration `yaml:"startup_check_timeout"`
+}
+
+// DeviceConfig defines a single TTY modem monitored by libgammu.
+type DeviceConfig struct {
+	PhoneID              string        `yaml:"phone_id"`
+	Label                string        `yaml:"label"`
+	Port                 string        `yaml:"port"`
+	Connection           string        `yaml:"connection"`
+	Model                string        `yaml:"model"`
+	PollInterval         time.Duration `yaml:"poll_interval"`
+	HeartbeatInterval    time.Duration `yaml:"heartbeat_interval"`
+	ReconnectBackoff     time.Duration `yaml:"reconnect_backoff"`
+	MaxReconnectBackoff  time.Duration `yaml:"max_reconnect_backoff"`
+	MaxConsecutiveErrors int           `yaml:"max_consecutive_errors"`
+	MultipartTimeout     time.Duration `yaml:"multipart_timeout"`
+	DeleteAfterStore     *bool         `yaml:"delete_after_store"`
+}
+
+// DeleteAfterStoreEnabled returns whether SMS should be deleted from SIM/modem after MySQL commit.
+func (d DeviceConfig) DeleteAfterStoreEnabled() bool {
+	if d.DeleteAfterStore == nil {
+		return true
+	}
+	return *d.DeleteAfterStore
+}
+
+// MySQLConfig defines MySQL connection and Gammu compatibility options.
+type MySQLConfig struct {
+	DSN                      string        `yaml:"dsn"`
+	MaxOpenConns             int           `yaml:"max_open_conns"`
+	MaxIdleConns             int           `yaml:"max_idle_conns"`
+	ConnectRetries           int           `yaml:"connect_retries"`
+	ConnectRetryInterval     time.Duration `yaml:"connect_retry_interval"`
+	AutoMigrate              *bool         `yaml:"auto_migrate"`
+	InboxStorageMode         string        `yaml:"inbox_storage_mode"`
+	MarkInboxProcessedOnPush bool          `yaml:"mark_inbox_processed_on_push"`
+}
+
+// AutoMigrateEnabled returns whether missing Gammu/queue tables should be created automatically.
+func (m MySQLConfig) AutoMigrateEnabled() bool {
+	if m.AutoMigrate == nil {
+		return true
+	}
+	return *m.AutoMigrate
+}
+
+// TelegramConfig defines Telegram Bot API settings and retry/alert controls.
+type TelegramConfig struct {
+	Enabled             *bool         `yaml:"enabled"`
+	BotToken            string        `yaml:"bot_token"`
+	ChatIDs             []string      `yaml:"chat_ids"`
+	ProxyURL            string        `yaml:"proxy_url"`
+	APIBaseURL          string        `yaml:"api_base_url"`
+	Timeout             time.Duration `yaml:"timeout"`
+	MaxRetries          int           `yaml:"max_retries"`
+	RetryScanInterval   time.Duration `yaml:"retry_scan_interval"`
+	NotifyDeviceEvents  *bool         `yaml:"notify_device_events"`
+	DeviceAlertCooldown time.Duration `yaml:"device_alert_cooldown"`
+}
+
+// IsEnabled returns whether Telegram push notifications are enabled.
+func (t TelegramConfig) IsEnabled() bool {
+	if t.Enabled == nil {
+		return true
+	}
+	return *t.Enabled
+}
+
+// NotifyDeviceEventsEnabled returns whether TTY startup/disconnect/recovery alerts are enabled.
+func (t TelegramConfig) NotifyDeviceEventsEnabled() bool {
+	if t.NotifyDeviceEvents == nil {
+		return true
+	}
+	return *t.NotifyDeviceEvents
+}
+
+func boolPtr(v bool) *bool {
+	return &v
+}
+
+// Load reads, applies defaults to, and validates a YAML configuration file.
+func Load(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config file %q: %w", path, err)
+	}
+	return Parse(raw)
+}
+
+// Parse unmarshals YAML bytes, applies defaults, and validates the resulting Config.
+func Parse(data []byte) (*Config, error) {
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("parse yaml config: %w", err)
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+// ApplyDefaults fills sensible defaults for omitted optional configuration fields.
+func (c *Config) ApplyDefaults() {
+	if strings.TrimSpace(c.Log.Level) == "" {
+		c.Log.Level = "info"
+	} else {
+		c.Log.Level = strings.ToLower(strings.TrimSpace(c.Log.Level))
+	}
+
+	if c.Service.StartupCheckTimeout <= 0 {
+		c.Service.StartupCheckTimeout = 8 * time.Second
+	}
+
+	for i := range c.Devices {
+		d := &c.Devices[i]
+		d.PhoneID = strings.TrimSpace(d.PhoneID)
+		d.Label = strings.TrimSpace(d.Label)
+		d.Port = strings.TrimSpace(d.Port)
+		d.Connection = strings.TrimSpace(d.Connection)
+		d.Model = strings.TrimSpace(d.Model)
+
+		if d.Label == "" {
+			d.Label = d.PhoneID
+		}
+		if d.Connection == "" {
+			d.Connection = "at115200"
+		}
+		if d.PollInterval <= 0 {
+			d.PollInterval = 3 * time.Second
+		}
+		if d.HeartbeatInterval <= 0 {
+			d.HeartbeatInterval = 30 * time.Second
+		}
+		if d.ReconnectBackoff <= 0 {
+			d.ReconnectBackoff = 3 * time.Second
+		}
+		if d.MaxReconnectBackoff <= 0 {
+			d.MaxReconnectBackoff = 60 * time.Second
+		}
+		if d.MaxReconnectBackoff < d.ReconnectBackoff {
+			d.MaxReconnectBackoff = d.ReconnectBackoff
+		}
+		if d.MaxConsecutiveErrors <= 0 {
+			d.MaxConsecutiveErrors = 3
+		}
+		if d.MultipartTimeout <= 0 {
+			d.MultipartTimeout = 30 * time.Second
+		}
+		if d.DeleteAfterStore == nil {
+			d.DeleteAfterStore = boolPtr(true)
+		}
+	}
+
+	if c.MySQL.MaxOpenConns <= 0 {
+		c.MySQL.MaxOpenConns = 10
+	}
+	if c.MySQL.MaxIdleConns <= 0 {
+		c.MySQL.MaxIdleConns = 5
+	}
+	if c.MySQL.ConnectRetries <= 0 {
+		c.MySQL.ConnectRetries = 5
+	}
+	if c.MySQL.ConnectRetryInterval <= 0 {
+		c.MySQL.ConnectRetryInterval = 3 * time.Second
+	}
+	if c.MySQL.AutoMigrate == nil {
+		c.MySQL.AutoMigrate = boolPtr(true)
+	}
+	if strings.TrimSpace(c.MySQL.InboxStorageMode) == "" {
+		c.MySQL.InboxStorageMode = InboxModeMerged
+	} else {
+		c.MySQL.InboxStorageMode = strings.ToLower(strings.TrimSpace(c.MySQL.InboxStorageMode))
+	}
+
+	if c.Telegram.Enabled == nil {
+		c.Telegram.Enabled = boolPtr(true)
+	}
+	c.Telegram.BotToken = strings.TrimSpace(c.Telegram.BotToken)
+	c.Telegram.ProxyURL = strings.TrimSpace(c.Telegram.ProxyURL)
+	if strings.TrimSpace(c.Telegram.APIBaseURL) == "" {
+		c.Telegram.APIBaseURL = "https://api.telegram.org"
+	} else {
+		c.Telegram.APIBaseURL = strings.TrimRight(strings.TrimSpace(c.Telegram.APIBaseURL), "/")
+	}
+	if c.Telegram.Timeout <= 0 {
+		c.Telegram.Timeout = 15 * time.Second
+	}
+	if c.Telegram.MaxRetries < 0 {
+		c.Telegram.MaxRetries = 0
+	}
+	if c.Telegram.RetryScanInterval <= 0 {
+		c.Telegram.RetryScanInterval = 10 * time.Second
+	}
+	if c.Telegram.NotifyDeviceEvents == nil {
+		c.Telegram.NotifyDeviceEvents = boolPtr(true)
+	}
+	if c.Telegram.DeviceAlertCooldown <= 0 {
+		c.Telegram.DeviceAlertCooldown = 1 * time.Minute
+	}
+}
+
+// Validate checks configuration invariants and returns descriptive errors on misconfiguration.
+func (c *Config) Validate() error {
+	switch c.Log.Level {
+	case "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("invalid log.level %q (expected debug, info, warn, or error)", c.Log.Level)
+	}
+
+	if len(c.Devices) == 0 {
+		return errors.New("at least one TTY device must be configured under devices")
+	}
+
+	seenPhoneIDs := make(map[string]struct{}, len(c.Devices))
+	seenPorts := make(map[string]struct{}, len(c.Devices))
+	for i, d := range c.Devices {
+		if d.PhoneID == "" {
+			return fmt.Errorf("devices[%d].phone_id is required", i)
+		}
+		if d.Port == "" {
+			return fmt.Errorf("devices[%d].port is required", i)
+		}
+		if _, dup := seenPhoneIDs[d.PhoneID]; dup {
+			return fmt.Errorf("duplicate devices phone_id %q", d.PhoneID)
+		}
+		seenPhoneIDs[d.PhoneID] = struct{}{}
+
+		if _, dup := seenPorts[d.Port]; dup {
+			return fmt.Errorf("duplicate devices port %q", d.Port)
+		}
+		seenPorts[d.Port] = struct{}{}
+	}
+
+	if strings.TrimSpace(c.MySQL.DSN) == "" {
+		return errors.New("mysql.dsn is required")
+	}
+	switch c.MySQL.InboxStorageMode {
+	case InboxModeMerged, InboxModeRawParts:
+	default:
+		return fmt.Errorf("invalid mysql.inbox_storage_mode %q (expected %q or %q)", c.MySQL.InboxStorageMode, InboxModeMerged, InboxModeRawParts)
+	}
+
+	if c.Telegram.IsEnabled() {
+		if c.Telegram.BotToken == "" {
+			return errors.New("telegram.bot_token is required when telegram.enabled is true")
+		}
+		validChats := 0
+		for _, id := range c.Telegram.ChatIDs {
+			if strings.TrimSpace(id) != "" {
+				validChats++
+			}
+		}
+		if validChats == 0 {
+			return errors.New("telegram.chat_ids must contain at least one chat ID when telegram.enabled is true")
+		}
+		if c.Telegram.ProxyURL != "" {
+			u, err := url.Parse(c.Telegram.ProxyURL)
+			if err != nil {
+				return fmt.Errorf("invalid telegram.proxy_url %q: %w", c.Telegram.ProxyURL, err)
+			}
+			switch strings.ToLower(u.Scheme) {
+			case "http", "https", "socks5", "socks5h":
+			default:
+				return fmt.Errorf("unsupported telegram.proxy_url scheme %q (supported: http, https, socks5, socks5h)", u.Scheme)
+			}
+		}
+	}
+
+	return nil
+}

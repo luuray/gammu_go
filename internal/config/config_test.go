@@ -1,0 +1,174 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestParseMinimalValidAndDefaults(t *testing.T) {
+	raw := `
+devices:
+  - phone_id: "sim1"
+    port: "/dev/ttyUSB0"
+mysql:
+  dsn: "smsd:secret@tcp(127.0.0.1:3306)/smsd?charset=utf8mb4&parseTime=true&loc=Local"
+telegram:
+  bot_token: "123456:ABCDEF"
+  chat_ids:
+    - "-1001234567890"
+`
+	cfg, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	if cfg.Log.Level != "info" {
+		t.Errorf("expected default log level info, got %q", cfg.Log.Level)
+	}
+	if cfg.Service.StartupCheckTimeout != 8*time.Second {
+		t.Errorf("expected default startup_check_timeout 8s, got %v", cfg.Service.StartupCheckTimeout)
+	}
+
+	d := cfg.Devices[0]
+	if d.Label != "sim1" {
+		t.Errorf("expected label fallback to phone_id, got %q", d.Label)
+	}
+	if d.Connection != "at115200" {
+		t.Errorf("expected default connection at115200, got %q", d.Connection)
+	}
+	if d.PollInterval != 3*time.Second || d.HeartbeatInterval != 30*time.Second {
+		t.Errorf("unexpected default intervals: poll=%v heartbeat=%v", d.PollInterval, d.HeartbeatInterval)
+	}
+	if d.ReconnectBackoff != 3*time.Second || d.MaxReconnectBackoff != 60*time.Second {
+		t.Errorf("unexpected reconnect backoff defaults: base=%v max=%v", d.ReconnectBackoff, d.MaxReconnectBackoff)
+	}
+	if d.MaxConsecutiveErrors != 3 || d.MultipartTimeout != 30*time.Second {
+		t.Errorf("unexpected error/multipart defaults: errors=%d timeout=%v", d.MaxConsecutiveErrors, d.MultipartTimeout)
+	}
+	if !d.DeleteAfterStoreEnabled() {
+		t.Errorf("expected delete_after_store to default to true")
+	}
+
+	if cfg.MySQL.InboxStorageMode != InboxModeMerged {
+		t.Errorf("expected default inbox_storage_mode merged, got %q", cfg.MySQL.InboxStorageMode)
+	}
+	if !cfg.MySQL.AutoMigrateEnabled() {
+		t.Errorf("expected auto_migrate to default to true")
+	}
+	if cfg.MySQL.MarkInboxProcessedOnPush {
+		t.Errorf("expected mark_inbox_processed_on_push to default to false")
+	}
+
+	if !cfg.Telegram.IsEnabled() || !cfg.Telegram.NotifyDeviceEventsEnabled() {
+		t.Errorf("expected telegram enabled and notify_device_events to default to true")
+	}
+	if cfg.Telegram.APIBaseURL != "https://api.telegram.org" {
+		t.Errorf("unexpected default APIBaseURL %q", cfg.Telegram.APIBaseURL)
+	}
+	if cfg.Telegram.DeviceAlertCooldown != time.Minute {
+		t.Errorf("expected default device_alert_cooldown 1m, got %v", cfg.Telegram.DeviceAlertCooldown)
+	}
+}
+
+func TestParseValidationErrors(t *testing.T) {
+	cases := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name:    "no devices",
+			yaml:    `mysql: { dsn: "u:p@tcp(127.0.0.1:3306)/db" }`,
+			wantErr: "at least one TTY device",
+		},
+		{
+			name: "duplicate phone_id",
+			yaml: `
+devices:
+  - { phone_id: "sim1", port: "/dev/ttyUSB0" }
+  - { phone_id: "sim1", port: "/dev/ttyUSB2" }
+mysql: { dsn: "u:p@tcp(127.0.0.1:3306)/db" }
+telegram: { enabled: false }
+`,
+			wantErr: "duplicate devices phone_id",
+		},
+		{
+			name: "duplicate port",
+			yaml: `
+devices:
+  - { phone_id: "sim1", port: "/dev/ttyUSB0" }
+  - { phone_id: "sim2", port: "/dev/ttyUSB0" }
+mysql: { dsn: "u:p@tcp(127.0.0.1:3306)/db" }
+telegram: { enabled: false }
+`,
+			wantErr: "duplicate devices port",
+		},
+		{
+			name: "invalid inbox_storage_mode",
+			yaml: `
+devices:
+  - { phone_id: "sim1", port: "/dev/ttyUSB0" }
+mysql:
+  dsn: "u:p@tcp(127.0.0.1:3306)/db"
+  inbox_storage_mode: "unknown"
+telegram: { enabled: false }
+`,
+			wantErr: "invalid mysql.inbox_storage_mode",
+		},
+		{
+			name: "missing bot_token when telegram enabled",
+			yaml: `
+devices:
+  - { phone_id: "sim1", port: "/dev/ttyUSB0" }
+mysql: { dsn: "u:p@tcp(127.0.0.1:3306)/db" }
+telegram:
+  enabled: true
+  chat_ids: ["123"]
+`,
+			wantErr: "telegram.bot_token is required",
+		},
+		{
+			name: "invalid proxy scheme",
+			yaml: `
+devices:
+  - { phone_id: "sim1", port: "/dev/ttyUSB0" }
+mysql: { dsn: "u:p@tcp(127.0.0.1:3306)/db" }
+telegram:
+  enabled: true
+  bot_token: "tok"
+  chat_ids: ["123"]
+  proxy_url: "ftp://127.0.0.1:21"
+`,
+			wantErr: "unsupported telegram.proxy_url scheme",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse([]byte(tc.yaml))
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %q", tc.wantErr, err.Error())
+			}
+		})
+	}
+}
+
+func TestLoadExampleConfigFile(t *testing.T) {
+	examplePath := filepath.Join("..", "..", "config.example.yaml")
+	if _, err := os.Stat(examplePath); err != nil {
+		t.Fatalf("config.example.yaml not found at %s: %v", examplePath, err)
+	}
+	cfg, err := Load(examplePath)
+	if err != nil {
+		t.Fatalf("Load(config.example.yaml) failed: %v", err)
+	}
+	if len(cfg.Devices) < 2 {
+		t.Fatalf("expected example config to demonstrate multi-TTY setup, got %d devices", len(cfg.Devices))
+	}
+}

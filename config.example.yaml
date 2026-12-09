@@ -1,0 +1,72 @@
+# gammu-smsd-go 配置文件示例
+# 复制为 config.yaml 并填写真实凭据后运行（config.yaml 已被 .gitignore 忽略）
+
+log:
+  level: "info"            # debug | info | warn | error
+  gammu_debug: false       # 开启后输出底层 libgammu AT 指令日志到 stderr
+
+service:
+  # 启动后等待各 TTY 完成首次握手的汇总观察窗口（不会阻塞正常设备收信）。
+  # 超时或首次连接失败的 TTY 会汇总告警，并在后台持续按退避策略自动重连。
+  startup_check_timeout: 8s
+
+# 支持配置一个或多个 TTY 串口设备，每个设备独立协程监听、互不影响
+devices:
+  - phone_id: "sim1_cmcc"  # 写入 Gammu inbox.RecipientID 及 phones.ID
+    label: "移动主卡"        # 推送到 Telegram 时展示的设备备注
+    # 强烈建议使用 /dev/serial/by-id/... 或 udev 自定义软链，防止重启/拔插后 ttyUSB 编号漂移
+    port: "/dev/ttyUSB0"
+    connection: "at115200" # libgammu 连接类型: at | at115200 | at19200 等
+    model: ""              # 通常留空由 libgammu 自动检测（或填 "at"）
+    poll_interval: 3s      # 轮询 SIM 卡新短信的间隔
+    heartbeat_interval: 30s # 更新 Gammu phones 表在线状态/信号/电量的间隔
+    reconnect_backoff: 3s  # 串口未就绪或运行期断开时的初始重连间隔
+    max_reconnect_backoff: 60s # 指数退避最大重连间隔
+    max_consecutive_errors: 3  # 连续发生多少次瞬时 AT 错误后强制断开重建连接
+    multipart_timeout: 30s # 长短信分片未收齐的最大等待时间（超时兜底拼接已收分片）
+    delete_after_store: true # MySQL 入库事务提交成功后立即删除 SIM 卡内短信防满卡
+
+  - phone_id: "sim2_cucc"
+    label: "联通副卡"
+    port: "/dev/ttyUSB2"
+    connection: "at115200"
+    poll_interval: 3s
+    heartbeat_interval: 30s
+    reconnect_backoff: 3s
+    max_reconnect_backoff: 60s
+    max_consecutive_errors: 3
+    multipart_timeout: 30s
+    delete_after_store: true
+
+mysql:
+  # 兼容原版 gammu-smsd MySQL 数据库（gammu / inbox / phones 表）
+  dsn: "smsd:change_me@tcp(127.0.0.1:3306)/smsd?charset=utf8mb4&parseTime=true&loc=Local"
+  max_open_conns: 10
+  max_idle_conns: 5
+  connect_retries: 5
+  connect_retry_interval: 3s
+  # 自动幂等建表（仅在表不存在时创建，不会对已有 Gammu 表执行 ALTER）
+  auto_migrate: true
+  # 长短信写入 inbox 表的兼容模式：
+  #   merged    - (默认) 等待分片拼合完成后，在 inbox 写入 1 条完整记录
+  #   raw_parts - (严格兼容原版 gammu-smsd) 按原始 PDU 分片带 UDH 逐行写入 inbox，TG 仍推送完整 1 条
+  inbox_storage_mode: "merged"
+  # 推送 Telegram 成功后是否将 inbox.Processed 更新为 'true'。
+  # 默认 false，避免干扰已有通过 Processed='false' 消费 Gammu inbox 的其他系统。
+  mark_inbox_processed_on_push: false
+
+telegram:
+  enabled: true
+  bot_token: "123456789:REPLACE_WITH_YOUR_BOT_TOKEN"
+  chat_ids:
+    - "-1001234567890"
+  # 可选代理，支持 http://、https://、socks5://、socks5h://
+  proxy_url: ""
+  api_base_url: "https://api.telegram.org"
+  timeout: 15s
+  max_retries: 10          # 失败后最大自动重试次数，0 表示无限重试
+  retry_scan_interval: 10s # 后台扫描待重试队列的时间间隔
+  # 是否向 Telegram 推送串口状态告警（启动未就绪 / 运行期断开 / 重连恢复）
+  notify_device_events: true
+  # 单个 TTY 断线告警冷却时间，防止接触不良频繁抖动刷屏
+  device_alert_cooldown: 1m
