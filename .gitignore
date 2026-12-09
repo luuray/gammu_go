@@ -1,0 +1,28 @@
+# Go build & test artifacts
+/bin/
+/dist/
+/gammu_go
+/gammu-sms-gateway
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.*
+
+# Sensitive runtime configurations (keep example templates tracked)
+config.yaml
+config.local.yaml
+*.local.yaml
+.env
+.env.*
+!config.example.yaml
+!.env.example
+
+# OS & IDE files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
