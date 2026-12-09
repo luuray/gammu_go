@@ -1,0 +1,31 @@
+[Unit]
+Description=Gammu Go Multi-TTY SMS Gateway & Telegram Notifier
+Documentation=https://github.com/luuray/gammu_go
+After=network-online.target mysql.service mariadb.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gammu-smsd
+Group=gammu-smsd
+# Access to /dev/ttyUSB* / /dev/ttyACM* serial devices on Debian/Ubuntu (use uucp on RHEL/CentOS/Arch)
+SupplementaryGroups=dialout
+ExecStart=/usr/local/bin/gammu-smsd-go -config /etc/gammu-smsd-go/config.yaml
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+# Basic hardening while preserving serial device access
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/etc/gammu-smsd-go
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=gammu-smsd-go
+
+[Install]
+WantedBy=multi-user.target

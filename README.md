@@ -1,0 +1,106 @@
+# gammu-smsd-go
+
+基于 **Golang + CGo (`libgammu`)** 实现的 Linux 多串口（TTY）短信接收守护服务：
+- 支持配置单个或多个 TTY 串口并发监听（每个串口独立 `GSM_StateMachine` 与 OS 线程绑定）。
+- **启动容错 & 运行期断线自愈**：
+  - 启动时部分或全部 TTY 未就绪/连接失败**不会导致服务崩溃或阻塞正常端口**；超观察窗口后汇总日志并推送 Telegram 告警，后台按指数退避持续探测重连。
+  - 运行期间通过**设备节点 `(Dev, Ino)` 漂移检测** + **`libgammu` 错误分级判定**，实时捕获 USB 拔插、掉线重枚举、AT 假死等故障，立即释放失效句柄与串口锁、将 Gammu `phones` 表置为离线，并在硬件恢复后自动重连、排空离线期间滞留在 SIM 卡的短信。
+- **长短信（UDH）驻卡等待拼接**：分片未收齐前暂不删卡，收齐或超过 `multipart_timeout` 后完整拼合入库并一次性清理所有槽位。
+- **100% 兼容原版 Gammu MySQL 表结构**：复用 `gammu` / `inbox` / `phones` 表，不破坏老库字段；同时用独立副表 `telegram_notify_queue` 实现**单事务入库后立即删 SIM 卡防满卡** + **Telegram 异步指数退避重试推送**。
+
+---
+
+## 一、Linux 依赖安装与编译
+
+### Debian / Ubuntu
+```bash
+sudo apt update
+sudo apt install -y build-essential pkg-config libgammu-dev
+```
+
+### RHEL / Rocky / AlmaLinux / Fedora
+```bash
+sudo dnf install -y gcc pkgconf-pkg-config gammu-devel
+```
+
+### 编译与测试
+```bash
+# 运行单元测试（跨平台支持）
+make test
+
+# 在 Linux 上使用 CGo 链接 libgammu 编译
+make build
+# 产出二进制：./bin/gammu-smsd-go
+```
+
+也可以在 macOS/任意宿主机通过 Docker 构建真正的 Linux CGo 镜像：
+```bash
+make docker-build
+```
+
+---
+
+## 二、配置文件与 Gammu MySQL 兼容性
+
+复制配置模板（`config.yaml` 已被 `.gitignore` 忽略，切勿将真实密码与 Token 提交到仓库）：
+```bash
+cp config.example.yaml config.yaml
+```
+
+### 兼容原版 Gammu MySQL 的关键选项
+- 建表 SQL 位于 [`deploy/sql/gammu_mysql.sql`](deploy/sql/gammu_mysql.sql)。开启 `mysql.auto_migrate: true` 时程序会自动幂等创建缺失的表，**绝不会对已有的 `gammu`、`inbox`、`phones` 表执行 `ALTER TABLE`**。
+- `mysql.inbox_storage_mode`：
+  - `merged`（默认推荐）：长短信拼合完成后在 `inbox` 写入 **1 条完整记录**（`TextDecoded` 为完整正文，`Text` 按 Gammu 规范写入大端 UCS-2BE 十六进制串，`RecipientID` 写入对应设备的 `phone_id`）。
+  - `raw_parts`（严格兼容 Kalkun / PlaySMS 等原版前端）：按原始 PDU 分片带 `UDH` Hex 逐行写入 `inbox`，推送到 Telegram 的仍然是完整拼接后的一条消息。
+- `mysql.mark_inbox_processed_on_push`：默认 `false`，保持 `inbox.Processed = 'false'`，避免干扰你现有的其他业务系统读取 `inbox`。
+
+---
+
+## 三、推荐：固定 Linux 多串口 TTY 路径（防重启/拔插编号漂移）
+
+当多口 USB 猫池或 4G 模组运行期间发生 USB 掉线重枚举，`/dev/ttyUSB0` 可能变成 `/dev/ttyUSB1`。强烈建议按以下方式固定端口路径：
+
+1. **直接使用内核生成的持久化软链**：
+   ```bash
+   ls -l /dev/serial/by-id/
+   ls -l /dev/serial/by-path/
+   ```
+   在 `config.yaml` 中将 `port` 设为 `/dev/serial/by-id/usb-...` 或 `/dev/serial/by-path/pci-...`。本服务会在每次轮询前追踪软链指向目标设备的 `(Dev, Ino)`，一旦 USB 重枚举会立即发现并无缝重连。
+
+2. **或编写 `udev` 规则**（`/etc/udev/rules.d/99-gsm-modems.rules`）：
+   ```udev
+   SUBSYSTEM=="tty", ATTRS{idVendor}=="2c7c", ATTRS{idProduct}=="0125", ENV{ID_USB_INTERFACE_NUM}=="02", SYMLINK+="ttyGSM_SIM1", GROUP="dialout", MODE="0660"
+   ```
+   重载规则：`sudo udevadm control --reload-rules && sudo udevadm trigger`
+
+---
+
+## 四、Linux `systemd` 部署
+
+```bash
+# 创建专用运行用户并加入串口访问组（Debian/Ubuntu 为 dialout，RHEL 为 uucp）
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin gammu-smsd
+sudo usermod -aG dialout gammu-smsd
+
+# 安装二进制、配置模板与 systemd 单元
+sudo make install
+
+# 编辑真实配置（数据库 DSN、TTY 路径、Telegram Bot Token & Chat ID）
+sudo vim /etc/gammu-smsd-go/config.yaml
+sudo chown -R root:gammu-smsd /etc/gammu-smsd-go
+sudo chmod 640 /etc/gammu-smsd-go/config.yaml
+
+# 启动并设置开机自启
+sudo systemctl enable --now gammu-smsd-go
+
+# 查看实时日志
+sudo journalctl -u gammu-smsd-go -f
+```
+
+---
+
+## 五、常见问题排查
+
+- **启动提示部分 TTY 未就绪**：请检查 `sudo ls -l /dev/ttyUSB*` 权限及用户是否在 `dialout` 组；确认没有同时运行原版 `gammu-smsd` 或 `ModemManager` 占用同一串口（建议停用 `ModemManager`：`sudo systemctl disable --now ModemManager`）。
+- **开启底层 AT 指令日志**：将 `log.level: "debug"` 且 `log.gammu_debug: true` 即可实时输出 `libgammu` 与模组的完整 AT 交互日志。
+- **Telegram 推送受限或超时**：在 `telegram.proxy_url` 中配置 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:1080`；网络中断期间所有短信已安全保存在 MySQL `inbox` 与 `telegram_notify_queue`，恢复后自动续推。
