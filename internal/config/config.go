@@ -52,6 +52,7 @@ type DeviceConfig struct {
 	MaxReconnectBackoff  time.Duration `yaml:"max_reconnect_backoff"`
 	MaxConsecutiveErrors int           `yaml:"max_consecutive_errors"`
 	MultipartTimeout     time.Duration `yaml:"multipart_timeout"`
+	SendTimeout          time.Duration `yaml:"send_timeout"`
 	DeleteAfterStore     *bool         `yaml:"delete_after_store"`
 }
 
@@ -95,6 +96,9 @@ type TelegramConfig struct {
 	RetryScanInterval   time.Duration `yaml:"retry_scan_interval"`
 	NotifyDeviceEvents  *bool         `yaml:"notify_device_events"`
 	DeviceAlertCooldown time.Duration `yaml:"device_alert_cooldown"`
+	CommandsEnabled     *bool         `yaml:"commands_enabled"`
+	CommandPollTimeout  time.Duration `yaml:"command_poll_timeout"`
+	AllowedUserIDs      []int64       `yaml:"allowed_user_ids"`
 }
 
 // IsEnabled returns whether Telegram push notifications are enabled.
@@ -103,6 +107,17 @@ func (t TelegramConfig) IsEnabled() bool {
 		return true
 	}
 	return *t.Enabled
+}
+
+// CommandsAreEnabled returns whether Telegram Bot command registration and polling are enabled.
+func (t TelegramConfig) CommandsAreEnabled() bool {
+	if !t.IsEnabled() {
+		return false
+	}
+	if t.CommandsEnabled == nil {
+		return true
+	}
+	return *t.CommandsEnabled
 }
 
 // NotifyDeviceEventsEnabled returns whether TTY startup/disconnect/recovery alerts are enabled.
@@ -186,6 +201,9 @@ func (c *Config) ApplyDefaults() {
 		if d.MultipartTimeout <= 0 {
 			d.MultipartTimeout = 30 * time.Second
 		}
+		if d.SendTimeout <= 0 {
+			d.SendTimeout = 30 * time.Second
+		}
 		if d.DeleteAfterStore == nil {
 			d.DeleteAfterStore = boolPtr(true)
 		}
@@ -236,6 +254,14 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Telegram.DeviceAlertCooldown <= 0 {
 		c.Telegram.DeviceAlertCooldown = 1 * time.Minute
+	}
+	if c.Telegram.CommandsEnabled == nil {
+		c.Telegram.CommandsEnabled = boolPtr(true)
+	}
+	if c.Telegram.CommandPollTimeout <= 0 {
+		c.Telegram.CommandPollTimeout = 25 * time.Second
+	} else if c.Telegram.CommandPollTimeout > 50*time.Second {
+		c.Telegram.CommandPollTimeout = 50 * time.Second
 	}
 }
 

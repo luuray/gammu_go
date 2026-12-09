@@ -86,15 +86,41 @@ type NotificationTask struct {
 	RetryCount    int
 }
 
+// SentSMSRecord represents an outbound SMS archive entry for Gammu's `sentitems` table.
+type SentSMSRecord struct {
+	PhoneID           string
+	IMEI              string
+	DestinationNumber string
+	SMSCNumber        string
+	Coding            string
+	Class             int
+	TextDecoded       string
+	PartsCount        int
+	TPMR              int
+	Success           bool
+	StatusError       int
+	CreatorID         string
+	SentAt            time.Time
+}
+
+// QueueStats summarizes the current row counts in `telegram_notify_queue`.
+type QueueStats struct {
+	Pending int
+	Sent    int
+	Failed  int
+}
+
 // Store defines the persistence operations required by TTY workers and the Telegram dispatcher.
 type Store interface {
 	SaveIncomingSMS(ctx context.Context, rec IncomingSMSRecord) (inboxID int64, queueID int64, err error)
+	RecordSentSMS(ctx context.Context, rec SentSMSRecord) error
 	UpsertPhoneOnline(ctx context.Context, st PhoneStatus) error
 	MarkPhoneOffline(ctx context.Context, phoneID, imei string) error
 	EnqueueDeviceAlert(ctx context.Context, alert DeviceAlertRecord) (int64, error)
 	FetchPendingNotifications(ctx context.Context, limit int) ([]NotificationTask, error)
 	MarkNotificationSent(ctx context.Context, queueID, inboxID int64) error
 	MarkNotificationRetry(ctx context.Context, queueID int64, nextRetryAt time.Time, lastErr string, markFailed bool) error
+	GetQueueStats(ctx context.Context) (QueueStats, error)
 	Close() error
 }
 
@@ -450,4 +476,98 @@ func (s *MySQLStore) MarkNotificationRetry(ctx context.Context, queueID int64, n
 		return fmt.Errorf("update notification %d retry state: %w", queueID, err)
 	}
 	return nil
+}
+
+// RecordSentSMS writes an outbound SMS into Gammu's `sentitems` table and increments `phones.Sent`.
+func (s *MySQLStore) RecordSentSMS(ctx context.Context, rec SentSMSRecord) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin sentitems tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var nextID int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(ID), 0) + 1 FROM sentitems FOR UPDATE`).Scan(&nextID); err != nil {
+		return fmt.Errorf("allocate sentitems ID: %w", err)
+	}
+
+	sentAt := rec.SentAt
+	if sentAt.IsZero() {
+		sentAt = time.Now()
+	}
+	status := "SendingOKNoReport"
+	if !rec.Success {
+		status = "SendingError"
+	}
+	coding := NormalizeGammuCoding(rec.Coding, rec.TextDecoded)
+	cls := rec.Class
+	if cls == 0 {
+		cls = -1
+	}
+
+	const insertSentSQL = `
+INSERT INTO sentitems (SendingDateTime, Text, DestinationNumber, Coding, UDH, SMSCNumber, Class, TextDecoded, ID, SenderID, SequencePosition, Status, StatusError, TPMR, RelativeValidity, CreatorID)
+VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, 1, ?, ?, ?, -1, ?)`
+
+	if _, err := tx.ExecContext(ctx, insertSentSQL,
+		sentAt,
+		EncodeUCS2Hex(rec.TextDecoded),
+		truncateStr(rec.DestinationNumber, 20),
+		coding,
+		truncateStr(rec.SMSCNumber, 20),
+		cls,
+		rec.TextDecoded,
+		nextID,
+		truncateStr(rec.PhoneID, 255),
+		status,
+		rec.StatusError,
+		rec.TPMR,
+		rec.CreatorID,
+	); err != nil {
+		return fmt.Errorf("insert sentitems: %w", err)
+	}
+
+	if rec.Success && (rec.IMEI != "" || rec.PhoneID != "") {
+		phoneKey := PhoneKey(rec.PhoneID, rec.IMEI)
+		if _, err := tx.ExecContext(ctx, `UPDATE phones SET Sent = Sent + 1, UpdatedInDB = NOW() WHERE IMEI = ?`, phoneKey); err != nil {
+			return fmt.Errorf("increment phones.Sent: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit sentitems tx: %w", err)
+	}
+	return nil
+}
+
+// GetQueueStats returns counts of pending, sent, and failed rows in `telegram_notify_queue`.
+func (s *MySQLStore) GetQueueStats(ctx context.Context) (QueueStats, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT status, COUNT(*) FROM telegram_notify_queue GROUP BY status`)
+	if err != nil {
+		return QueueStats{}, fmt.Errorf("query telegram queue stats: %w", err)
+	}
+	defer rows.Close()
+
+	var stats QueueStats
+	for rows.Next() {
+		var status string
+		var cnt int
+		if err := rows.Scan(&status, &cnt); err != nil {
+			return QueueStats{}, fmt.Errorf("scan queue stats: %w", err)
+		}
+		switch status {
+		case NotifyStatusPending:
+			stats.Pending = cnt
+		case NotifyStatusSent:
+			stats.Sent = cnt
+		case NotifyStatusFailed:
+			stats.Failed = cnt
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return QueueStats{}, fmt.Errorf("iterate queue stats: %w", err)
+	}
+	return stats, nil
 }

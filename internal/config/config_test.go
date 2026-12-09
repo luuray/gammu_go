@@ -45,8 +45,8 @@ telegram:
 	if d.ReconnectBackoff != 3*time.Second || d.MaxReconnectBackoff != 60*time.Second {
 		t.Errorf("unexpected reconnect backoff defaults: base=%v max=%v", d.ReconnectBackoff, d.MaxReconnectBackoff)
 	}
-	if d.MaxConsecutiveErrors != 3 || d.MultipartTimeout != 30*time.Second {
-		t.Errorf("unexpected error/multipart defaults: errors=%d timeout=%v", d.MaxConsecutiveErrors, d.MultipartTimeout)
+	if d.MaxConsecutiveErrors != 3 || d.MultipartTimeout != 30*time.Second || d.SendTimeout != 30*time.Second {
+		t.Errorf("unexpected error/multipart/send defaults: errors=%d multipart=%v send=%v", d.MaxConsecutiveErrors, d.MultipartTimeout, d.SendTimeout)
 	}
 	if !d.DeleteAfterStoreEnabled() {
 		t.Errorf("expected delete_after_store to default to true")
@@ -70,6 +70,9 @@ telegram:
 	}
 	if cfg.Telegram.DeviceAlertCooldown != time.Minute {
 		t.Errorf("expected default device_alert_cooldown 1m, got %v", cfg.Telegram.DeviceAlertCooldown)
+	}
+	if !cfg.Telegram.CommandsAreEnabled() || cfg.Telegram.CommandPollTimeout != 25*time.Second {
+		t.Errorf("unexpected telegram command defaults: enabled=%v poll=%v", cfg.Telegram.CommandsAreEnabled(), cfg.Telegram.CommandPollTimeout)
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 type memStore struct {
 	mu           sync.Mutex
 	savedSMS     []store.IncomingSMSRecord
+	sentSMS      []store.SentSMSRecord
 	alerts       []store.DeviceAlertRecord
 	onlineCalls  map[string]int
 	offlineCalls map[string]int
@@ -40,6 +41,17 @@ func (m *memStore) SaveIncomingSMS(_ context.Context, rec store.IncomingSMSRecor
 	m.savedSMS = append(m.savedSMS, rec)
 	id := int64(len(m.savedSMS))
 	return id, id * 10, nil
+}
+
+func (m *memStore) RecordSentSMS(_ context.Context, rec store.SentSMSRecord) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sentSMS = append(m.sentSMS, rec)
+	return nil
+}
+
+func (m *memStore) GetQueueStats(context.Context) (store.QueueStats, error) {
+	return store.QueueStats{}, nil
 }
 
 func (m *memStore) UpsertPhoneOnline(_ context.Context, st store.PhoneStatus) error {

@@ -164,10 +164,14 @@ type fakeNotifyStore struct {
 func (f *fakeNotifyStore) SaveIncomingSMS(context.Context, store.IncomingSMSRecord) (int64, int64, error) {
 	return 0, 0, nil
 }
+func (f *fakeNotifyStore) RecordSentSMS(context.Context, store.SentSMSRecord) error { return nil }
 func (f *fakeNotifyStore) UpsertPhoneOnline(context.Context, store.PhoneStatus) error { return nil }
 func (f *fakeNotifyStore) MarkPhoneOffline(context.Context, string, string) error     { return nil }
 func (f *fakeNotifyStore) EnqueueDeviceAlert(context.Context, store.DeviceAlertRecord) (int64, error) {
 	return 0, nil
+}
+func (f *fakeNotifyStore) GetQueueStats(context.Context) (store.QueueStats, error) {
+	return store.QueueStats{}, nil
 }
 func (f *fakeNotifyStore) Close() error { return nil }
 

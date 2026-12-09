@@ -24,6 +24,7 @@ devices:
     max_reconnect_backoff: 60s # 指数退避最大重连间隔
     max_consecutive_errors: 3  # 连续发生多少次瞬时 AT 错误后强制断开重建连接
     multipart_timeout: 30s # 长短信分片未收齐的最大等待时间（超时兜底拼接已收分片）
+    send_timeout: 30s      # 单条 PDU 通过串口发送时的最大等待超时
     delete_after_store: true # MySQL 入库事务提交成功后立即删除 SIM 卡内短信防满卡
 
   - phone_id: "sim2_cucc"
@@ -70,3 +71,9 @@ telegram:
   notify_device_events: true
   # 单个 TTY 断线告警冷却时间，防止接触不良频繁抖动刷屏
   device_alert_cooldown: 1m
+  # 是否启用 Bot 命令注册（setMyCommands）与轮询调用（/status、/devices、/send、/help）
+  commands_enabled: true
+  # Telegram getUpdates 长轮询等待秒数（建议 20s~30s，最大 50s）
+  command_poll_timeout: 25s
+  # 可选：额外限制允许执行命令的 Telegram User ID 白名单（留空表示允许 chat_ids 内的所有成员）
+  allowed_user_ids: []

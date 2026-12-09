@@ -217,3 +217,72 @@ func TestPhoneOnlineOfflineAndAlertQueue(t *testing.T) {
 		t.Fatalf("unmet sqlmock expectations: %v", err)
 	}
 }
+
+func TestRecordSentSMSAndQueueStats(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock.New: %v", err)
+	}
+	defer db.Close()
+
+	st := NewMySQLStore(db, config.InboxModeMerged, false)
+	sentAt := time.Date(2026, 12, 9, 23, 20, 0, 0, time.Local)
+
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT COALESCE\(MAX\(ID\), 0\) \+ 1 FROM sentitems FOR UPDATE`).
+		WillReturnRows(sqlmock.NewRows([]string{"next_id"}).AddRow(12))
+	mock.ExpectExec(`INSERT INTO sentitems`).
+		WithArgs(
+			sentAt,
+			EncodeUCS2Hex("测试发送"),
+			"+8613800138000",
+			CodingUnicodeNoCompression,
+			"",
+			-1,
+			"测试发送",
+			int64(12),
+			"sim1",
+			"SendingOKNoReport",
+			-1,
+			42,
+			"telegram:chat=100,user=200",
+		).
+		WillReturnResult(sqlmock.NewResult(12, 1))
+	mock.ExpectExec(`UPDATE phones SET Sent = Sent \+ 1, UpdatedInDB = NOW\(\) WHERE IMEI = \?`).
+		WithArgs("861234").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	if err := st.RecordSentSMS(context.Background(), SentSMSRecord{
+		PhoneID:           "sim1",
+		IMEI:              "861234",
+		DestinationNumber: "+8613800138000",
+		Class:             -1,
+		TextDecoded:       "测试发送",
+		PartsCount:        1,
+		TPMR:              42,
+		Success:           true,
+		StatusError:       -1,
+		CreatorID:         "telegram:chat=100,user=200",
+		SentAt:            sentAt,
+	}); err != nil {
+		t.Fatalf("RecordSentSMS: %v", err)
+	}
+
+	mock.ExpectQuery(`SELECT status, COUNT\(\*\) FROM telegram_notify_queue GROUP BY status`).
+		WillReturnRows(sqlmock.NewRows([]string{"status", "cnt"}).
+			AddRow("pending", 3).
+			AddRow("sent", 120).
+			AddRow("failed", 1))
+
+	stats, err := st.GetQueueStats(context.Background())
+	if err != nil {
+		t.Fatalf("GetQueueStats: %v", err)
+	}
+	if stats.Pending != 3 || stats.Sent != 120 || stats.Failed != 1 {
+		t.Fatalf("unexpected queue stats: %+v", stats)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet sqlmock expectations: %v", err)
+	}
+}
