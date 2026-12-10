@@ -9,8 +9,11 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
@@ -20,27 +23,217 @@ import (
 	"github.com/luuray/gammu_go/internal/notifier"
 )
 
-var errUserAbort = errors.New("user aborted wizard")
+var (
+	errUserAbort   = errors.New("user aborted wizard")
+	errDoubleCtrlC = errors.New("user pressed Ctrl-C twice")
+)
 
-type prompter struct {
-	r   *bufio.Reader
-	out io.Writer
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
 }
 
-func newPrompter(r io.Reader, out io.Writer) *prompter {
-	return &prompter{
-		r:   bufio.NewReader(r),
-		out: out,
+func (sw *syncWriter) Write(p []byte) (int, error) {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return sw.w.Write(p)
+}
+
+type lineResult struct {
+	line string
+	err  error
+}
+
+type prompter struct {
+	r            *bufio.Reader
+	out          io.Writer
+	reqCh        chan struct{}
+	resCh        chan lineResult
+	doneCh       chan struct{}
+	abortCh      chan struct{}
+	firstCtrlCCh chan struct{}
+	ctrlCWindow  time.Duration
+	cancelCtx    context.CancelFunc
+
+	mu            sync.Mutex
+	inFlight      bool
+	waitingPrompt string
+	lastInterrupt time.Time
+	aborted       bool
+	abortErr      error
+	closed        bool
+}
+
+func newPrompter(r io.Reader, out io.Writer, ctrlCWindow time.Duration, cancelCtx context.CancelFunc) *prompter {
+	if ctrlCWindow <= 0 {
+		ctrlCWindow = 5 * time.Second
+	}
+	p := &prompter{
+		r:            bufio.NewReader(r),
+		out:          out,
+		reqCh:        make(chan struct{}, 1),
+		resCh:        make(chan lineResult, 1),
+		doneCh:       make(chan struct{}),
+		abortCh:      make(chan struct{}),
+		firstCtrlCCh: make(chan struct{}, 1),
+		ctrlCWindow:  ctrlCWindow,
+		cancelCtx:    cancelCtx,
+	}
+	go p.readLoop()
+	return p
+}
+
+func (p *prompter) readLoop() {
+	for {
+		select {
+		case <-p.doneCh:
+			return
+		case <-p.reqCh:
+			line, err := p.r.ReadString('\n')
+			select {
+			case p.resCh <- lineResult{line: line, err: err}:
+			case <-p.doneCh:
+				return
+			}
+		}
+	}
+}
+
+func (p *prompter) close() {
+	p.mu.Lock()
+	if !p.closed {
+		p.closed = true
+		close(p.doneCh)
+	}
+	p.mu.Unlock()
+}
+
+func (p *prompter) isAborted() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.aborted
+}
+
+func (p *prompter) abortError() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.abortErr != nil {
+		return p.abortErr
+	}
+	return errUserAbort
+}
+
+func (p *prompter) triggerAbortLocked(err error) {
+	if p.aborted {
+		return
+	}
+	p.aborted = true
+	p.abortErr = err
+	close(p.abortCh)
+	if p.cancelCtx != nil {
+		p.cancelCtx()
+	}
+}
+
+func (p *prompter) handleSignal(sig os.Signal) {
+	if sig == syscall.SIGTERM {
+		p.mu.Lock()
+		p.triggerAbortLocked(errUserAbort)
+		p.mu.Unlock()
+		return
+	}
+
+	// SIGINT / Ctrl-C: require pressing twice within ctrlCWindow to abort.
+	now := time.Now()
+	p.mu.Lock()
+	if p.aborted || p.closed {
+		p.mu.Unlock()
+		return
+	}
+	if !p.lastInterrupt.IsZero() && now.Sub(p.lastInterrupt) <= p.ctrlCWindow {
+		p.triggerAbortLocked(errDoubleCtrlC)
+		p.mu.Unlock()
+		return
+	}
+
+	p.lastInterrupt = now
+	waiting := p.waitingPrompt != ""
+	p.mu.Unlock()
+
+	if waiting {
+		select {
+		case p.firstCtrlCCh <- struct{}{}:
+		default:
+		}
+	} else {
+		fmt.Fprintln(p.out, "\n(提示：再按一次 Ctrl+C 停止并退出配置向导)")
+	}
+}
+
+func (p *prompter) readRawLine(displayPrompt string) (string, error) {
+	fmt.Fprint(p.out, displayPrompt)
+
+	p.mu.Lock()
+	if p.aborted {
+		err := p.abortErr
+		p.mu.Unlock()
+		if err == nil {
+			err = errUserAbort
+		}
+		return "", err
+	}
+	p.waitingPrompt = displayPrompt
+	needReq := !p.inFlight
+	if needReq {
+		p.inFlight = true
+	}
+	p.mu.Unlock()
+
+	if needReq {
+		select {
+		case p.reqCh <- struct{}{}:
+		case <-p.abortCh:
+			p.mu.Lock()
+			p.waitingPrompt = ""
+			p.mu.Unlock()
+			return "", p.abortError()
+		}
+	}
+
+	for {
+		select {
+		case <-p.abortCh:
+			p.mu.Lock()
+			p.waitingPrompt = ""
+			p.mu.Unlock()
+			return "", p.abortError()
+		case <-p.firstCtrlCCh:
+			fmt.Fprintf(p.out, "\n(提示：再按一次 Ctrl+C 停止并退出配置向导，或继续输入)\n%s", displayPrompt)
+		case res := <-p.resCh:
+			p.mu.Lock()
+			p.inFlight = false
+			p.waitingPrompt = ""
+			p.lastInterrupt = time.Time{}
+			aborted := p.aborted
+			abortErr := p.abortErr
+			p.mu.Unlock()
+			if aborted {
+				if abortErr == nil {
+					abortErr = errUserAbort
+				}
+				return "", abortErr
+			}
+			return res.line, res.err
+		}
 	}
 }
 
 func (p *prompter) askLine(prompt, defaultVal string) (string, error) {
+	display := fmt.Sprintf("%s: ", prompt)
 	if defaultVal != "" {
-		fmt.Fprintf(p.out, "%s [%s]: ", prompt, defaultVal)
-	} else {
-		fmt.Fprintf(p.out, "%s: ", prompt)
+		display = fmt.Sprintf("%s [%s]: ", prompt, defaultVal)
 	}
-	line, err := p.r.ReadString('\n')
+	line, err := p.readRawLine(display)
 	if err != nil {
 		if errors.Is(err, io.EOF) {
 			trimmed := strings.TrimSpace(line)
@@ -59,12 +252,11 @@ func (p *prompter) askLine(prompt, defaultVal string) (string, error) {
 }
 
 func (p *prompter) askLineAllowClear(prompt, defaultVal string) (string, error) {
+	display := fmt.Sprintf("%s: ", prompt)
 	if defaultVal != "" {
-		fmt.Fprintf(p.out, "%s [%s] (输入 - 清空): ", prompt, defaultVal)
-	} else {
-		fmt.Fprintf(p.out, "%s: ", prompt)
+		display = fmt.Sprintf("%s [%s] (输入 - 清空): ", prompt, defaultVal)
 	}
-	line, err := p.r.ReadString('\n')
+	line, err := p.readRawLine(display)
 	if err != nil {
 		if errors.Is(err, io.EOF) {
 			trimmed := strings.TrimSpace(line)
@@ -93,9 +285,9 @@ func (p *prompter) askYesNo(prompt string, defaultYes bool) (bool, error) {
 	if defaultYes {
 		hint = "Y/n"
 	}
+	display := fmt.Sprintf("%s [%s]: ", prompt, hint)
 	for {
-		fmt.Fprintf(p.out, "%s [%s]: ", prompt, hint)
-		line, err := p.r.ReadString('\n')
+		line, err := p.readRawLine(display)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				trimmed := strings.TrimSpace(line)
@@ -143,10 +335,52 @@ func RunWizardCLI(
 		return 2
 	}
 
-	p := newPrompter(stdin, stdout)
+	wizardCtx, cancelWizard := context.WithCancel(ctx)
+	defer cancelWizard()
+
+	safeOut := &syncWriter{w: stdout}
+	p := newPrompter(stdin, safeOut, deps.CtrlCWindow, cancelWizard)
+	defer p.close()
+
+	sigCh := deps.SignalCh
+	if sigCh == nil {
+		osSigCh := make(chan os.Signal, 4)
+		signal.Notify(osSigCh, os.Interrupt, syscall.SIGTERM)
+		defer signal.Stop(osSigCh)
+		sigCh = osSigCh
+	}
+
+	sigDone := make(chan struct{})
+	go func() {
+		defer close(sigDone)
+		for {
+			select {
+			case <-p.doneCh:
+				return
+			case <-wizardCtx.Done():
+				p.mu.Lock()
+				p.triggerAbortLocked(errUserAbort)
+				p.mu.Unlock()
+				return
+			case sig, ok := <-sigCh:
+				if !ok {
+					return
+				}
+				p.handleSignal(sig)
+			}
+		}
+	}()
+	defer func() {
+		p.close()
+		<-sigDone
+	}()
+
+	stdout = safeOut
+
 	fmt.Fprintf(stdout, "==================================================\n")
 	fmt.Fprintf(stdout, "  gammu-smsd-go 交互式配置向导 (%s)\n", version)
 	fmt.Fprintf(stdout, "  自动扫描 TTY 串口、读取 SIM ICCID/手机号并生成配置\n")
+	fmt.Fprintf(stdout, "  提示：连按两次 Ctrl+C 可随时停止并退出向导\n")
 	fmt.Fprintf(stdout, "==================================================\n\n")
 
 	// 1. Determine target config file path.
@@ -201,7 +435,7 @@ func RunWizardCLI(
 
 	// 4. TTY discovery & selection.
 	if mode == "all" || mode == "devices_sims" {
-		scanned, daemonRunning, err = runDeviceScanAndSelect(ctx, p, stdout, cfg, *connFlag, sockPath, deps)
+		scanned, daemonRunning, err = runDeviceScanAndSelect(wizardCtx, p, stdout, cfg, *connFlag, sockPath, deps)
 		if err != nil {
 			return handleWizardError(err, stderr)
 		}
@@ -216,14 +450,14 @@ func RunWizardCLI(
 
 	// 6. MySQL setup & test.
 	if mode == "all" || mode == "mysql" {
-		if err := runMySQLStep(ctx, p, stdout, cfg, deps); err != nil {
+		if err := runMySQLStep(wizardCtx, p, stdout, cfg, deps); err != nil {
 			return handleWizardError(err, stderr)
 		}
 	}
 
 	// 7. Telegram Bot setup & test.
 	if mode == "all" || mode == "telegram" {
-		if err := runTelegramStep(ctx, p, stdout, cfg, deps); err != nil {
+		if err := runTelegramStep(wizardCtx, p, stdout, cfg, deps); err != nil {
 			return handleWizardError(err, stderr)
 		}
 	}
@@ -277,6 +511,10 @@ func RunWizardCLI(
 }
 
 func handleWizardError(err error, stderr io.Writer) int {
+	if errors.Is(err, errDoubleCtrlC) {
+		fmt.Fprintln(stderr, "\n已收到两次 Ctrl+C，已停止配置向导，未修改配置文件。")
+		return 130
+	}
 	if errors.Is(err, errUserAbort) {
 		fmt.Fprintln(stderr, "\n已中止配置向导，未修改配置文件。")
 		return 130
@@ -385,6 +623,9 @@ func runDeviceScanAndSelect(
 		NumberATCmd: numberATCmd,
 		SocketPath:  sockPath,
 	}, deps)
+	if p.isAborted() || ctx.Err() != nil {
+		return nil, daemonRunning, p.abortError()
+	}
 
 	if daemonRunning {
 		fmt.Fprintln(out, "提示：检测到 gammu-smsd-go 守护服务正在运行，已直接复用在线串口状态（避免串口冲突）。")
@@ -425,6 +666,9 @@ func runDeviceScanAndSelect(
 					NumberATCmd: numberATCmd,
 					SocketPath:  sockPath,
 				}, deps)
+				if p.isAborted() || ctx.Err() != nil {
+					return nil, daemonRunning, p.abortError()
+				}
 				fmt.Fprintln(out)
 				renderScannedPortsTable(out, scanned, true)
 				fmt.Fprintln(out)
@@ -1010,6 +1254,9 @@ func runMySQLStep(ctx context.Context, p *prompter, out io.Writer, cfg *config.C
 
 		fmt.Fprintln(out, "正在连接 MySQL...")
 		if err := deps.TestMySQL(ctx, cfg.MySQL); err != nil {
+			if p.isAborted() || ctx.Err() != nil {
+				return p.abortError()
+			}
 			fmt.Fprintf(out, "MySQL 连接测试失败：%v\n", err)
 			retry, rErr := p.askYesNo("是否重新输入 MySQL 配置？（选 n 仍可保留当前配置，服务支持断连降级并在后台重连）", true)
 			if rErr != nil {
@@ -1151,6 +1398,9 @@ func runTelegramStep(ctx context.Context, p *prompter, out io.Writer, cfg *confi
 			fmt.Fprintln(out, "正在连接 Telegram Bot API...")
 			me, err := deps.VerifyTelegram(ctx, cfg.Telegram)
 			if err != nil {
+				if p.isAborted() || ctx.Err() != nil {
+					return p.abortError()
+				}
 				fmt.Fprintf(out, "Bot 验证失败：%v\n", err)
 				retry, rErr := p.askYesNo("是否重新填写 Token/代理？", true)
 				if rErr != nil {
@@ -1184,6 +1434,9 @@ func runTelegramStep(ctx context.Context, p *prompter, out io.Writer, cfg *confi
 				fmt.Fprintln(out, "正在读取 Bot 最近的会话列表（如未出现，请先在 Telegram 中向该 Bot 或目标群组发一条任意消息）...")
 				chats, err := deps.FetchTelegramChats(ctx, cfg.Telegram)
 				if err != nil {
+					if p.isAborted() || ctx.Err() != nil {
+						return p.abortError()
+					}
 					fmt.Fprintf(out, "自动获取会话失败：%v\n", err)
 					continue
 				}
@@ -1282,6 +1535,9 @@ func runTelegramStep(ctx context.Context, p *prompter, out io.Writer, cfg *confi
 		if sendTest {
 			msg := "<b>✅ gammu-smsd-go 配置向导测试通知</b>\nTelegram Bot 推送链路连通正常。"
 			if err := deps.SendTelegramTest(ctx, cfg.Telegram, msg); err != nil {
+				if p.isAborted() || ctx.Err() != nil {
+					return p.abortError()
+				}
 				fmt.Fprintf(out, "发送测试消息失败：%v\n", err)
 				retry, rErr := p.askYesNo("是否重新调整 Telegram 配置？", true)
 				if rErr != nil {

@@ -29,14 +29,15 @@ var (
 func main() {
 	rawArgs := os.Args[1:]
 	if subcmd, subArgs, ok := extractWizardOrScanArgs(rawArgs); ok {
-		cliCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		var code int
 		if wizard.IsWizardSubcommand(subcmd) {
-			code = wizard.RunWizardCLI(cliCtx, subArgs, os.Stdin, os.Stdout, os.Stderr, version, nil)
+			// RunWizardCLI manages SIGINT (double Ctrl-C to abort) and SIGTERM directly.
+			code = wizard.RunWizardCLI(context.Background(), subArgs, os.Stdin, os.Stdout, os.Stderr, version, nil)
 		} else {
+			cliCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 			code = wizard.RunScanCLI(cliCtx, subArgs, os.Stdout, os.Stderr, nil)
+			stop()
 		}
-		stop()
 		os.Exit(code)
 	}
 	if shouldDispatchCLI(rawArgs) {

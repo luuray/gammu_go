@@ -56,6 +56,8 @@ type Dependencies struct {
 	FetchTelegramChats func(ctx context.Context, cfg config.TelegramConfig) ([]notifier.MessageChat, error)
 	SendTelegramTest   func(ctx context.Context, cfg config.TelegramConfig, htmlText string) error
 	DefaultConfigPath  func() string
+	SignalCh           <-chan os.Signal
+	CtrlCWindow        time.Duration
 }
 
 func (d *Dependencies) withDefaults() Dependencies {
@@ -86,6 +88,9 @@ func (d *Dependencies) withDefaults() Dependencies {
 	}
 	if out.DefaultConfigPath == nil {
 		out.DefaultConfigPath = defaultConfigFilePath
+	}
+	if out.CtrlCWindow <= 0 {
+		out.CtrlCWindow = 5 * time.Second
 	}
 	return out
 }

@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
 
@@ -393,5 +396,134 @@ func TestRunScanCLIJSONAndDaemonMerge(t *testing.T) {
 	}
 	if scanned[1].Port != "/dev/ttyUSB10" || scanned[1].Source != "serial-at" || scanned[1].ICCID != "89860499887766554433" {
 		t.Fatalf("unexpected scanned[1]: %+v", scanned[1])
+	}
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func waitForSubstring(t *testing.T, buf *lockedBuffer, want string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if strings.Contains(buf.String(), want) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %q in output:\n%s", want, buf.String())
+}
+
+func TestWizardDoubleCtrlCAbortAndSingleCtrlCContinue(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.yaml")
+	origContent := "original: true\n"
+	if err := os.WriteFile(cfgPath, []byte(origContent), 0o640); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	pr, pw := io.Pipe()
+	defer func() {
+		_ = pw.Close()
+		_ = pr.Close()
+	}()
+
+	sigCh := make(chan os.Signal, 8)
+	var stdout, stderr lockedBuffer
+
+	deps := &Dependencies{
+		SignalCh:    sigCh,
+		CtrlCWindow: 150 * time.Millisecond,
+	}
+
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- RunWizardCLI(
+			context.Background(),
+			[]string{"-config", cfgPath},
+			pr,
+			&stdout,
+			&stderr,
+			"test-ver",
+			deps,
+		)
+	}()
+
+	// Wait until wizard is blocked on mode selection prompt.
+	waitForSubstring(t, &stdout, "请输入选项编号 (1-5)", 2*time.Second)
+
+	// 1st Ctrl-C must NOT abort; it should display the double Ctrl-C hint and re-prompt.
+	sigCh <- os.Interrupt
+	waitForSubstring(t, &stdout, "再按一次 Ctrl+C", 2*time.Second)
+
+	select {
+	case code := <-doneCh:
+		t.Fatalf("wizard should NOT exit on single Ctrl-C (exited with %d)", code)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Submitting normal input ("4" -> MySQL only) resets the Ctrl-C state.
+	if _, err := io.WriteString(pw, "4\n"); err != nil {
+		t.Fatalf("write mode choice: %v", err)
+	}
+	waitForSubstring(t, &stdout, "是否直接粘贴完整 MySQL DSN", 2*time.Second)
+
+	// A single Ctrl-C after normal input must again only warn.
+	sigCh <- os.Interrupt
+	time.Sleep(30 * time.Millisecond)
+	select {
+	case code := <-doneCh:
+		t.Fatalf("wizard should NOT exit on single Ctrl-C after normal input (exited with %d)", code)
+	default:
+	}
+
+	// Wait past CtrlCWindow (150ms) so the first Ctrl-C expires.
+	time.Sleep(180 * time.Millisecond)
+
+	// Another single Ctrl-C after expiry starts a new window (still does not exit).
+	sigCh <- os.Interrupt
+	time.Sleep(25 * time.Millisecond)
+	select {
+	case code := <-doneCh:
+		t.Fatalf("wizard should NOT exit when previous Ctrl-C expired (exited with %d)", code)
+	default:
+	}
+
+	// Immediate 2nd Ctrl-C within the window must abort immediately (without pressing Enter).
+	sigCh <- os.Interrupt
+	select {
+	case code := <-doneCh:
+		if code != 130 {
+			t.Fatalf("expected exit code 130 on double Ctrl-C, got %d (stderr=%s)", code, stderr.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("wizard did not abort promptly on double Ctrl-C")
+	}
+
+	if !strings.Contains(stderr.String(), "两次 Ctrl+C") {
+		t.Errorf("expected double Ctrl-C notice in stderr, got:\n%s", stderr.String())
+	}
+
+	// Original config file must remain completely untouched.
+	after, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config after abort: %v", err)
+	}
+	if string(after) != origContent {
+		t.Fatalf("expected original config to be untouched, got %q", string(after))
 	}
 }
