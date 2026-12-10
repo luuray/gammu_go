@@ -1,9 +1,10 @@
 BINARY := gammu-smsd-go
 BIN_DIR := bin
+DIST_DIR := dist
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: all build test vet docker-build install clean
+.PHONY: all build build-linux-arm64 test vet docker-build install clean
 
 all: vet test build
 
@@ -23,6 +24,13 @@ test:
 ## Build Linux Docker image (compiles real libgammu CGo inside Debian Bookworm)
 docker-build:
 	docker build --build-arg VERSION=$(VERSION) -t gammu-smsd-go:$(VERSION) .
+
+## Cross-compile production Debian aarch64 (linux/arm64) CGo binary via Docker into dist/
+build-linux-arm64:
+	@mkdir -p $(DIST_DIR)
+	docker run --rm --platform linux/arm64 -v "$(CURDIR):/src" -w /src golang:bookworm sh -c \
+		"apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config libgammu-dev && \
+		CGO_ENABLED=1 GOOS=linux GOARCH=arm64 go build -v -trimpath -ldflags '$(LDFLAGS)' -o /src/$(DIST_DIR)/$(BINARY)-linux-arm64 ./cmd/gammu-smsd-go"
 
 ## Install binary and systemd service on Linux host (requires sudo)
 install: build

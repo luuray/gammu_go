@@ -1,5 +1,5 @@
 # Multi-stage Linux build with real libgammu-dev CGo compilation
-FROM golang:1.23-bookworm AS builder
+FROM golang:bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
