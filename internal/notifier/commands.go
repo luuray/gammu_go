@@ -40,6 +40,7 @@ type ServiceController interface {
 	StartedAt() time.Time
 	Version() string
 	InboxStorageMode() string
+	DBHealth() store.DBHealthSnapshot
 	DeviceSnapshots() []worker.DeviceStatusSnapshot
 	QueueStats(ctx context.Context) (store.QueueStats, error)
 	SendSMS(ctx context.Context, selector, recipient, text, creatorID string) (worker.SendSMSOutcome, error)
@@ -278,13 +279,24 @@ func (h *CommandHandler) buildStatusReply(ctx context.Context) string {
 	b.WriteString(fmt.Sprintf("<b>运行时长：</b>%s\n", html.EscapeString(formatDurationHuman(uptime))))
 	b.WriteString(fmt.Sprintf("<b>入库模式：</b><code>%s</code>\n", html.EscapeString(h.ctrl.InboxStorageMode())))
 
-	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	qStats, qErr := h.ctrl.QueueStats(qCtx)
-	cancel()
-	if qErr != nil {
-		b.WriteString(fmt.Sprintf("<b>推送队列：</b>查询失败 (%s)\n", html.EscapeString(qErr.Error())))
+	dbHealth := h.ctrl.DBHealth()
+	if dbHealth.Online {
+		b.WriteString(fmt.Sprintf("<b>数据库：</b>🟢 在线（重连次数：%d）\n", dbHealth.ReconnectCount))
+		qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		qStats, qErr := h.ctrl.QueueStats(qCtx)
+		cancel()
+		if qErr != nil {
+			b.WriteString(fmt.Sprintf("<b>推送队列：</b>查询失败 (%s)\n", html.EscapeString(qErr.Error())))
+		} else {
+			b.WriteString(fmt.Sprintf("<b>推送队列：</b>待发 %d ｜ 已发 %d ｜ 失败 %d\n", qStats.Pending, qStats.Sent, qStats.Failed))
+		}
 	} else {
-		b.WriteString(fmt.Sprintf("<b>推送队列：</b>待发 %d ｜ 已发 %d ｜ 失败 %d\n", qStats.Pending, qStats.Sent, qStats.Failed))
+		reason := dbHealth.LastError
+		if reason == "" {
+			reason = "连接中"
+		}
+		b.WriteString(fmt.Sprintf("<b>数据库：</b>🔴 离线重连中（原因：%s）\n", html.EscapeString(reason)))
+		b.WriteString("<b>推送队列：</b>等待数据库恢复后同步（新短信暂安全保留在 SIM 卡）\n")
 	}
 
 	b.WriteString(fmt.Sprintf("<b>串口汇总：</b>在线 %d / 总计 %d\n", onlineCount, len(snaps)))

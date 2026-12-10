@@ -4,9 +4,11 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"html"
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -56,15 +58,22 @@ func main() {
 
 	st, err := store.OpenMySQL(ctx, cfg.MySQL)
 	if err != nil {
-		logger.Error("connect to MySQL failed", "error", err)
+		logger.Error("initialize MySQL store failed", "error", err)
 		os.Exit(1)
 	}
+	st.SetLogger(logger.With("component", "mysql"))
 	defer func() {
 		if closeErr := st.Close(); closeErr != nil {
 			logger.Warn("close MySQL connection failed", "error", closeErr)
 		}
 	}()
-	logger.Info("connected to MySQL successfully", "auto_migrate", cfg.MySQL.AutoMigrateEnabled())
+	if dbHealth := st.DBHealth(); dbHealth.Online {
+		logger.Info("connected to MySQL successfully", "auto_migrate", cfg.MySQL.AutoMigrateEnabled())
+	} else {
+		logger.Warn("MySQL unavailable at startup; starting in degraded mode and auto-reconnecting in background",
+			"error", dbHealth.LastError,
+		)
+	}
 
 	var disp *notifier.Dispatcher
 	var tgClient *notifier.TelegramClient
@@ -95,9 +104,55 @@ func main() {
 		TriggerNotifier:     triggerFn,
 		LockOSThread:        true,
 	})
-	if err := mgr.LoadAliasesFromStore(ctx); err != nil {
-		logger.Warn("load persisted SIM aliases from MySQL failed, continuing with config profiles only", "error", err)
+	if st.DBHealth().Online {
+		if err := mgr.LoadAliasesFromStore(ctx); err != nil {
+			logger.Warn("load persisted SIM aliases from MySQL failed, continuing with config profiles only", "error", err)
+		}
 	}
+
+	// Wire automatic MySQL reconnect callbacks and direct Telegram DB status alerts
+	// (bypassing MySQL queue so admins are notified even while MySQL itself is down).
+	var dbAlertMu sync.Mutex
+	var lastDBDownAlert time.Time
+	st.SetHooks(
+		func(rCtx context.Context) {
+			if err := mgr.LoadAliasesFromStore(rCtx); err != nil && rCtx.Err() == nil {
+				logger.Warn("reload persisted SIM aliases after MySQL reconnect failed", "error", err)
+			}
+			if triggerFn != nil {
+				triggerFn()
+			}
+		},
+		func(online bool, reason string) {
+			if !cfg.Telegram.IsEnabled() || !cfg.Telegram.NotifyDeviceEventsEnabled() || tgClient == nil {
+				return
+			}
+			if !online {
+				dbAlertMu.Lock()
+				if !lastDBDownAlert.IsZero() && time.Since(lastDBDownAlert) < cfg.Telegram.DeviceAlertCooldown {
+					dbAlertMu.Unlock()
+					return
+				}
+				lastDBDownAlert = time.Now()
+				dbAlertMu.Unlock()
+			}
+			var msgHTML string
+			if online {
+				msgHTML = "<b>🟢 MySQL 数据库连接已恢复</b>\n━━━━━━━━━━━━━━\n后台已自动刷新连接池并同步表结构，离线期间滞留在 SIM 卡的新短信与队列将自动补推。"
+			} else {
+				msgHTML = fmt.Sprintf("<b>🔴 MySQL 数据库连接已断开</b>\n━━━━━━━━━━━━━━\n后台正在持续自动重连；断连期间收到的新短信会安全保留在 SIM 卡内不删除，待恢复后自动补入库。\n原因：<code>%s</code>",
+					html.EscapeString(reason))
+			}
+			alertCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			for _, chatID := range cfg.Telegram.ChatIDs {
+				if sendErr := tgClient.SendReplyHTML(alertCtx, chatID, 0, msgHTML); sendErr != nil {
+					logger.Warn("send direct Telegram MySQL alert failed", "chat_id", chatID, "error", sendErr)
+				}
+			}
+		},
+	)
+	st.StartMonitor(ctx)
 	mgr.Start(ctx)
 
 	var cmdHandler *notifier.CommandHandler
@@ -118,7 +173,7 @@ func main() {
 	}
 
 	<-ctx.Done()
-	logger.Info("shutdown signal received, stopping Telegram commands, TTY workers, and dispatcher")
+	logger.Info("shutdown signal received, stopping Telegram commands, TTY workers, dispatcher, and DB monitor")
 
 	if cmdHandler != nil {
 		cmdHandler.Wait()
@@ -127,6 +182,7 @@ func main() {
 	if disp != nil {
 		disp.Wait()
 	}
+	st.Wait()
 
 	logger.Info("gammu-smsd-go stopped cleanly")
 }
@@ -141,6 +197,7 @@ type daemonController struct {
 func (c *daemonController) StartedAt() time.Time                     { return c.mgr.StartedAt() }
 func (c *daemonController) Version() string                          { return c.version }
 func (c *daemonController) InboxStorageMode() string                 { return c.inboxMode }
+func (c *daemonController) DBHealth() store.DBHealthSnapshot         { return c.store.DBHealth() }
 func (c *daemonController) DeviceSnapshots() []worker.DeviceStatusSnapshot { return c.mgr.Snapshots() }
 func (c *daemonController) QueueStats(ctx context.Context) (store.QueueStats, error) {
 	return c.store.GetQueueStats(ctx)

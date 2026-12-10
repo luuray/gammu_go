@@ -19,6 +19,7 @@ type fakeServiceController struct {
 	startedAt time.Time
 	version   string
 	inboxMode string
+	dbHealth  store.DBHealthSnapshot
 	snaps     []worker.DeviceStatusSnapshot
 	stats     store.QueueStats
 
@@ -36,6 +37,7 @@ type fakeServiceController struct {
 func (f *fakeServiceController) StartedAt() time.Time                     { return f.startedAt }
 func (f *fakeServiceController) Version() string                          { return f.version }
 func (f *fakeServiceController) InboxStorageMode() string                 { return f.inboxMode }
+func (f *fakeServiceController) DBHealth() store.DBHealthSnapshot         { return f.dbHealth }
 func (f *fakeServiceController) DeviceSnapshots() []worker.DeviceStatusSnapshot { return f.snaps }
 func (f *fakeServiceController) QueueStats(context.Context) (store.QueueStats, error) {
 	return f.stats, nil
@@ -159,6 +161,7 @@ func TestCommandHandlerAuthStatusDevicesAndSend(t *testing.T) {
 		startedAt: startedAt,
 		version:   "v1.2.0",
 		inboxMode: "merged",
+		dbHealth:  store.DBHealthSnapshot{Online: true, Migrated: true, ReconnectCount: 2},
 		stats:     store.QueueStats{Pending: 1, Sent: 50, Failed: 0},
 		snaps: []worker.DeviceStatusSnapshot{
 			{
@@ -268,6 +271,7 @@ func TestCommandHandlerAuthStatusDevicesAndSend(t *testing.T) {
 
 	statusReply := replies[0].Text
 	if !strings.Contains(statusReply, "在线 1 / 总计 2") ||
+		!strings.Contains(statusReply, "🟢 在线（重连次数：2）") ||
 		!strings.Contains(statusReply, "860001111111111") ||
 		!strings.Contains(statusReply, "+8613800138000") ||
 		!strings.Contains(statusReply, "89860011112222333344") ||
@@ -275,6 +279,13 @@ func TestCommandHandlerAuthStatusDevicesAndSend(t *testing.T) {
 		!strings.Contains(statusReply, "待发 1 ｜ 已发 50 ｜ 失败 0") ||
 		!strings.Contains(statusReply, "离线 (重连中)") {
 		t.Fatalf("unexpected /status reply:\n%s", statusReply)
+	}
+
+	// Verify /status renders offline DB cleanly when MySQL is reconnecting.
+	ctrl.dbHealth = store.DBHealthSnapshot{Online: false, LastError: "connection refused"}
+	offlineStatus := h.buildStatusReply(context.Background())
+	if !strings.Contains(offlineStatus, "🔴 离线重连中") || !strings.Contains(offlineStatus, "安全保留在 SIM 卡") {
+		t.Fatalf("expected offline DB indicator in /status, got:\n%s", offlineStatus)
 	}
 
 	sendOKReply := replies[1].Text

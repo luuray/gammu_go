@@ -6,7 +6,7 @@
   - 启动时部分或全部 TTY 未就绪/连接失败**不会导致服务崩溃或阻塞正常端口**；超观察窗口后汇总日志并推送 Telegram 告警，后台按指数退避持续探测重连。
   - 运行期间通过**设备节点 `(Dev, Ino)` 漂移检测** + **`libgammu` 错误分级判定**，实时捕获 USB 拔插、掉线重枚举、AT 假死等故障，立即释放失效句柄与串口锁、将 Gammu `phones` 表置为离线，并在硬件恢复后自动重连、排空离线期间滞留在 SIM 卡的短信。
 - **长短信（UDH）驻卡等待拼接**：分片未收齐前暂不删卡，收齐或超过 `multipart_timeout` 后完整拼合入库并一次性清理所有槽位。
-- **100% 兼容原版 Gammu MySQL 表结构**：复用 `gammu` / `inbox` / `phones` / `sentitems` 表，不破坏老库字段；同时用独立副表 `telegram_notify_queue` 实现**单事务入库后立即删 SIM 卡防满卡** + **Telegram 异步指数退避重试推送**。
+- **100% 兼容原版 Gammu MySQL 表结构 & 自动重连自愈**：复用 `gammu` / `inbox` / `phones` / `sentitems` 表，不破坏老库字段；内置连接池活性保活（自动注入拨号/读写超时、`CheckConnLiveness`、`conn_max_idle_time`）、遇坏连接/服务端重启时自动清空失效空闲池并透明重试事务；即便启动或运行期间 MySQL 长时间不可用也不会崩溃，新短信会安全保留在 SIM 卡内不删除，并通过 Telegram 直连发送数据库断连/恢复告警，待 MySQL 恢复后自动补建表、重载别名并补入库推送。
 - **连接后自动 AT 识别 SIM 序列号（ICCID）与本机手机号**：每次 TTY 串口连接或断线重连时，通过 POSIX `termios` 依次自动探测 `AT+ICCID` / `AT+QCCID` / `AT+CCID` / `AT^ICCID?` / `AT+CRSM=176,12258,0,0,10`（3GPP `EF_ICCID` BCD 通用解码）获取 SIM 卡 ICCID，并尝试 `AT+CNUM` / `AT+CPBS="ON"` + `AT+CPBR=1,5`（以及 `libgammu` `MEM_ON` 回退）获取本机号码，随后彻底释放临时句柄交由 `libgammu` 独占接管；结果将自动呈现在启动日志、来信推送、恢复告警及 `/status`、`/devices` 命令中（也可通过 `devices[].iccid_at_cmd` / `number_at_cmd` 自定义专属模组指令）。
 - **动态 SIM 身份绑定与防 TTY 漂移**：将物理 TTY 串口池（`devices:`）与逻辑 SIM 档案/别名（`sims:` 及运行时 `/alias` 命令）解耦；即使重启或 USB Hub 重置导致 `/dev/ttyUSB0` 与 `/dev/ttyUSB2` 顺序互换，收到短信写入 Gammu `inbox.RecipientID`、推送 Telegram 以及通过 `/send <别名/号码/ICCID/尾号>` 发信都能自动跟随真实的 SIM 卡而非死板绑定端口，并在发信执行前二次校验 `ICCID` 防止串卡。
 - **Telegram Bot 交互命令**：服务启动时自动通过 `setMyCommands` 注册命令菜单，支持长轮询接收 `/status`、`/devices`、`/send <卡别名/号码/ICCID/尾号> <收件人> <内容>`、`/alias <卡标识> <新别名> [备注]` 及 `/help`。
