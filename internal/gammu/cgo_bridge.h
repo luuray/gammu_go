@@ -9,6 +9,7 @@
 typedef struct {
     char imei[64];
     char imsi[64];
+    char phone_number[64];
     char net_code[32];
     char net_name[128];
     int battery_percent;
@@ -58,5 +59,10 @@ GSM_Error gammu_go_delete_sms(GSM_StateMachine *s, int location);
 GSM_Error gammu_go_send_sms(GSM_StateMachine *s, const char *recipient, const char *utf8_text, int timeout_sec, int *out_parts, int *out_mr);
 int gammu_go_is_disconnect_error(GSM_Error err);
 const char *gammu_go_error_string(GSM_Error err);
+
+/* Lightweight POSIX termios helpers for AT probing right before GSM_InitConnection. */
+int gammu_go_serial_open(const char *device, int baud);
+int gammu_go_serial_exec_at(int fd, const char *cmd, int timeout_ms, char *out_buf, size_t out_size);
+void gammu_go_serial_close(int fd);
 
 #endif /* GAMMU_GO_CGO_BRIDGE_H */

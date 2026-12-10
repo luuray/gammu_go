@@ -10,6 +10,7 @@ package gammu
 import "C"
 
 import (
+	"fmt"
 	"sync"
 	"time"
 	"unsafe"
@@ -33,7 +34,29 @@ func NewFactory() ModemFactory {
 	return &LibGammuFactory{}
 }
 
-// Open allocates a dedicated GSM_StateMachine and initializes the TTY connection.
+type cgoSerialATExecutor struct {
+	fd C.int
+}
+
+func (e *cgoSerialATExecutor) ExecAT(cmd string, timeout time.Duration) (string, error) {
+	cCmd := C.CString(cmd)
+	defer C.free(unsafe.Pointer(cCmd))
+
+	timeoutMs := int(timeout.Milliseconds())
+	if timeoutMs <= 0 {
+		timeoutMs = 800
+	}
+
+	var buf [4096]C.char
+	n := C.gammu_go_serial_exec_at(e.fd, cCmd, C.int(timeoutMs), &buf[0], C.size_t(len(buf)))
+	if n < 0 {
+		return "", fmt.Errorf("serial AT exec %q failed", cmd)
+	}
+	return C.GoStringN(&buf[0], n), nil
+}
+
+// Open probes SIM ICCID/PhoneNumber via AT commands (when using an AT connection),
+// releases the temporary serial fd cleanly, and then initializes libgammu's GSM_StateMachine.
 func (f *LibGammuFactory) Open(opts OpenOptions) (Modem, error) {
 	InitGlobal()
 
@@ -46,6 +69,15 @@ func (f *LibGammuFactory) Open(opts OpenOptions) (Modem, error) {
 	cModel := C.CString(opts.Model)
 	defer C.free(unsafe.Pointer(cModel))
 
+	// Phase 1: Best-effort AT probe for SIM ICCID & MSISDN before handing the TTY to libgammu.
+	var simIdent SIMIdentity
+	if baud := ParseBaudFromConnection(opts.Connection); baud > 0 {
+		if fd := C.gammu_go_serial_open(cDevice, C.int(baud)); fd >= 0 {
+			simIdent = ProbeSIMIdentity(&cgoSerialATExecutor{fd: fd}, opts.ICCIDATCmd, opts.NumberATCmd)
+			C.gammu_go_serial_close(fd)
+		}
+	}
+
 	debugFlag := C.int(0)
 	if opts.Debug {
 		debugFlag = 1
@@ -57,11 +89,15 @@ func (f *LibGammuFactory) Open(opts OpenOptions) (Modem, error) {
 		return nil, wrapGammuError("open", errCode)
 	}
 
-	return &cgoModem{sm: sm}, nil
+	return &cgoModem{
+		sm:       sm,
+		simIdent: simIdent,
+	}, nil
 }
 
 type cgoModem struct {
-	sm *C.GSM_StateMachine
+	sm       *C.GSM_StateMachine
+	simIdent SIMIdentity
 }
 
 func (m *cgoModem) ReadDeviceInfo() (DeviceInfo, error) {
@@ -79,13 +115,20 @@ func (m *cgoModem) ReadDeviceInfo() (DeviceInfo, error) {
 		return DeviceInfo{}, wrapGammuError("read_info", errCode)
 	}
 
+	phoneNum := m.simIdent.PhoneNumber
+	if phoneNum == "" {
+		phoneNum = C.GoString(&cInfo.phone_number[0])
+	}
+
 	return DeviceInfo{
-		IMEI:    C.GoString(&cInfo.imei[0]),
-		IMSI:    C.GoString(&cInfo.imsi[0]),
-		NetCode: C.GoString(&cInfo.net_code[0]),
-		NetName: C.GoString(&cInfo.net_name[0]),
-		Battery: int(cInfo.battery_percent),
-		Signal:  int(cInfo.signal_percent),
+		IMEI:        C.GoString(&cInfo.imei[0]),
+		IMSI:        C.GoString(&cInfo.imsi[0]),
+		ICCID:       m.simIdent.ICCID,
+		PhoneNumber: phoneNum,
+		NetCode:     C.GoString(&cInfo.net_code[0]),
+		NetName:     C.GoString(&cInfo.net_name[0]),
+		Battery:     int(cInfo.battery_percent),
+		Signal:      int(cInfo.signal_percent),
 	}, nil
 }
 

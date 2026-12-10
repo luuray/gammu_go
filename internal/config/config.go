@@ -46,6 +46,8 @@ type DeviceConfig struct {
 	Port                 string        `yaml:"port"`
 	Connection           string        `yaml:"connection"`
 	Model                string        `yaml:"model"`
+	ICCIDATCmd           string        `yaml:"iccid_at_cmd"`
+	NumberATCmd          string        `yaml:"number_at_cmd"`
 	PollInterval         time.Duration `yaml:"poll_interval"`
 	HeartbeatInterval    time.Duration `yaml:"heartbeat_interval"`
 	ReconnectBackoff     time.Duration `yaml:"reconnect_backoff"`
@@ -173,6 +175,8 @@ func (c *Config) ApplyDefaults() {
 		d.Port = strings.TrimSpace(d.Port)
 		d.Connection = strings.TrimSpace(d.Connection)
 		d.Model = strings.TrimSpace(d.Model)
+		d.ICCIDATCmd = strings.TrimSpace(d.ICCIDATCmd)
+		d.NumberATCmd = strings.TrimSpace(d.NumberATCmd)
 
 		if d.Label == "" {
 			d.Label = d.PhoneID

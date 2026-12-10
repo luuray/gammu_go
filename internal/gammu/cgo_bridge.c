@@ -2,10 +2,15 @@
 
 #include "cgo_bridge.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
+#include <termios.h>
 #include <time.h>
+#include <unistd.h>
 
 static char *gammu_unicode_to_utf8_alloc(const unsigned char *unicode_str) {
     if (unicode_str == NULL) {
@@ -185,6 +190,31 @@ GSM_Error gammu_go_read_info(GSM_StateMachine *s, gammu_device_info_t *out_info)
             if (utf8_name != NULL) {
                 snprintf(out_info->net_name, sizeof(out_info->net_name), "%s", utf8_name);
                 free(utf8_name);
+            }
+        }
+    } else if (gammu_go_is_disconnect_error(err)) {
+        return err;
+    }
+
+    /* Bonus fallback: read SIM Own Numbers (MEM_ON slot 1) via libgammu phonebook API. */
+    GSM_MemoryEntry pbk;
+    memset(&pbk, 0, sizeof(pbk));
+    pbk.MemoryType = MEM_ON;
+    pbk.Location = 1;
+    err = GSM_GetMemory(s, &pbk);
+    if (err == ERR_NONE) {
+        for (int i = 0; i < pbk.EntriesNum; i++) {
+            if (pbk.Entries[i].EntryType == PBK_Number_General ||
+                pbk.Entries[i].EntryType == PBK_Number_Mobile) {
+                char *utf8_num = gammu_unicode_to_utf8_alloc(pbk.Entries[i].Text);
+                if (utf8_num != NULL) {
+                    if (utf8_num[0] != '\0') {
+                        snprintf(out_info->phone_number, sizeof(out_info->phone_number), "%s", utf8_num);
+                        free(utf8_num);
+                        break;
+                    }
+                    free(utf8_num);
+                }
             }
         }
     } else if (gammu_go_is_disconnect_error(err)) {
@@ -573,4 +603,198 @@ GSM_Error gammu_go_send_sms(GSM_StateMachine *s, const char *recipient, const ch
         *out_mr = last_mr;
     }
     return ERR_NONE;
+}
+
+static speed_t gammu_map_baud(int baud) {
+    switch (baud) {
+        case 9600:
+            return B9600;
+        case 19200:
+            return B19200;
+        case 38400:
+            return B38400;
+        case 57600:
+            return B57600;
+        case 230400:
+            return B230400;
+#ifdef B460800
+        case 460800:
+            return B460800;
+#endif
+        case 115200:
+        default:
+            return B115200;
+    }
+}
+
+static long long gammu_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return (long long)time(NULL) * 1000LL;
+    }
+    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
+}
+
+static int gammu_at_response_complete(const char *buf, size_t len) {
+    size_t pos = 0;
+    while (pos < len) {
+        size_t line_start = pos;
+        while (pos < len && buf[pos] != '\n' && buf[pos] != '\r') {
+            pos++;
+        }
+        size_t line_end = pos;
+        int has_eol = (pos < len);
+        while (pos < len && (buf[pos] == '\n' || buf[pos] == '\r')) {
+            pos++;
+        }
+        if (!has_eol) {
+            break;
+        }
+        size_t line_len = line_end - line_start;
+        if ((line_len == 2 && memcmp(buf + line_start, "OK", 2) == 0) ||
+            (line_len == 5 && memcmp(buf + line_start, "ERROR", 5) == 0) ||
+            (line_len >= 11 && memcmp(buf + line_start, "+CME ERROR:", 11) == 0) ||
+            (line_len >= 11 && memcmp(buf + line_start, "+CMS ERROR:", 11) == 0)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int gammu_go_serial_open(const char *device, int baud) {
+    if (device == NULL || device[0] == '\0') {
+        return -1;
+    }
+    int fd = open(device, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (fd < 0) {
+        return -1;
+    }
+
+    struct termios tio;
+    memset(&tio, 0, sizeof(tio));
+    if (tcgetattr(fd, &tio) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    cfmakeraw(&tio);
+    tio.c_cflag |= (CLOCAL | CREAD);
+    tio.c_cflag &= ~PARENB;
+    tio.c_cflag &= ~CSTOPB;
+    tio.c_cflag &= ~CSIZE;
+    tio.c_cflag |= CS8;
+#ifdef CRTSCTS
+    tio.c_cflag &= ~CRTSCTS;
+#endif
+    tio.c_cc[VMIN] = 0;
+    tio.c_cc[VTIME] = 0;
+
+    speed_t spd = gammu_map_baud(baud);
+    cfsetispeed(&tio, spd);
+    cfsetospeed(&tio, spd);
+
+    if (tcsetattr(fd, TCSANOW, &tio) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    tcflush(fd, TCIOFLUSH);
+    return fd;
+}
+
+int gammu_go_serial_exec_at(int fd, const char *cmd, int timeout_ms, char *out_buf, size_t out_size) {
+    if (fd < 0 || cmd == NULL || out_buf == NULL || out_size < 2) {
+        return -1;
+    }
+    out_buf[0] = '\0';
+
+    tcflush(fd, TCIFLUSH);
+
+    size_t cmd_len = strlen(cmd);
+    char *wire = (char *)malloc(cmd_len + 3);
+    if (wire == NULL) {
+        return -1;
+    }
+    memcpy(wire, cmd, cmd_len);
+    wire[cmd_len] = '\r';
+    wire[cmd_len + 1] = '\n';
+    wire[cmd_len + 2] = '\0';
+
+    size_t written = 0;
+    size_t total_wire = cmd_len + 2;
+    while (written < total_wire) {
+        ssize_t n = write(fd, wire + written, total_wire - written);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                usleep(5000);
+                continue;
+            }
+            free(wire);
+            return -1;
+        }
+        written += (size_t)n;
+    }
+    free(wire);
+
+    if (timeout_ms <= 0) {
+        timeout_ms = 800;
+    }
+    long long deadline = gammu_monotonic_ms() + (long long)timeout_ms;
+    size_t total_read = 0;
+
+    while (total_read < out_size - 1) {
+        long long remaining = deadline - gammu_monotonic_ms();
+        if (remaining <= 0) {
+            break;
+        }
+
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fd, &rfds);
+
+        struct timeval tv;
+        tv.tv_sec = (time_t)(remaining / 1000LL);
+        tv.tv_usec = (suseconds_t)((remaining % 1000LL) * 1000LL);
+
+        int sel = select(fd + 1, &rfds, NULL, NULL, &tv);
+        if (sel < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (sel == 0) {
+            break;
+        }
+
+        ssize_t n = read(fd, out_buf + total_read, (out_size - 1) - total_read);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            break;
+        }
+        total_read += (size_t)n;
+        out_buf[total_read] = '\0';
+
+        if (gammu_at_response_complete(out_buf, total_read)) {
+            break;
+        }
+    }
+
+    out_buf[total_read] = '\0';
+    return (int)total_read;
+}
+
+void gammu_go_serial_close(int fd) {
+    if (fd >= 0) {
+        tcflush(fd, TCIOFLUSH);
+        close(fd);
+    }
 }

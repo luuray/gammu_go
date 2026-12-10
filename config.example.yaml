@@ -18,6 +18,9 @@ devices:
     port: "/dev/ttyUSB0"
     connection: "at115200" # libgammu 连接类型: at | at115200 | at19200 等
     model: ""              # 通常留空由 libgammu 自动检测（或填 "at"）
+    # 可选：自定义连接成功后查询 SIM 序列号(ICCID) / 本机手机号的 AT 指令；留空自动依次探测常见指令
+    # iccid_at_cmd: "AT+QCCID"
+    # number_at_cmd: "AT+CNUM"
     poll_interval: 3s      # 轮询 SIM 卡新短信的间隔
     heartbeat_interval: 30s # 更新 Gammu phones 表在线状态/信号/电量的间隔
     reconnect_backoff: 3s  # 串口未就绪或运行期断开时的初始重连间隔

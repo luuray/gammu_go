@@ -44,20 +44,24 @@ func IsImmediateDisconnect(err error) bool {
 
 // OpenOptions configures how libgammu opens a TTY serial modem.
 type OpenOptions struct {
-	Port       string
-	Connection string
-	Model      string
-	Debug      bool
+	Port        string
+	Connection  string
+	Model       string
+	Debug       bool
+	ICCIDATCmd  string
+	NumberATCmd string
 }
 
 // DeviceInfo holds hardware, SIM, and cellular network metrics for Gammu's `phones` table.
 type DeviceInfo struct {
-	IMEI    string
-	IMSI    string
-	NetCode string
-	NetName string
-	Battery int
-	Signal  int
+	IMEI        string
+	IMSI        string
+	ICCID       string
+	PhoneNumber string
+	NetCode     string
+	NetName     string
+	Battery     int
+	Signal      int
 }
 
 // RawSMSPart represents one physical PDU slot stored on SIM/modem memory.
