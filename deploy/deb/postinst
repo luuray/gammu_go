@@ -44,7 +44,9 @@ case "$1" in
 
         if [ "$FIRST_CONFIG" -eq 1 ]; then
             echo "gammu-smsd-go: created /etc/gammu-smsd-go/config.yaml from template."
-            echo "Edit /etc/gammu-smsd-go/config.yaml and start the service with:"
+            echo "Run the interactive configuration wizard to scan TTYs, probe SIM ICCIDs, and configure MySQL/Telegram:"
+            echo "  sudo gammu-smsd-go wizard"
+            echo "Or edit /etc/gammu-smsd-go/config.yaml manually, then start the service with:"
             echo "  sudo systemctl enable --now gammu-smsd-go"
         fi
         ;;

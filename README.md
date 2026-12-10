@@ -10,7 +10,7 @@
 - **连接后自动 AT 识别 SIM 序列号（ICCID）与本机手机号**：每次 TTY 串口连接或断线重连时，通过 POSIX `termios` 依次自动探测 `AT+ICCID` / `AT+QCCID` / `AT+CCID` / `AT^ICCID?` / `AT+CRSM=176,12258,0,0,10`（3GPP `EF_ICCID` BCD 通用解码）获取 SIM 卡 ICCID，并尝试 `AT+CNUM` / `AT+CPBS="ON"` + `AT+CPBR=1,5`（以及 `libgammu` `MEM_ON` 回退）获取本机号码，随后彻底释放临时句柄交由 `libgammu` 独占接管；结果将自动呈现在启动日志、来信推送、恢复告警及 `/status`、`/devices` 命令中（也可通过 `devices[].iccid_at_cmd` / `number_at_cmd` 自定义专属模组指令）。
 - **动态 SIM 身份绑定与防 TTY 漂移**：将物理 TTY 串口池（`devices:`）与逻辑 SIM 档案/别名（`sims:` 及运行时 `/alias` 命令）解耦；即使重启或 USB Hub 重置导致 `/dev/ttyUSB0` 与 `/dev/ttyUSB2` 顺序互换，收到短信写入 Gammu `inbox.RecipientID`、推送 Telegram 以及通过 `/send <别名/号码/ICCID/尾号>` 发信都能自动跟随真实的 SIM 卡而非死板绑定端口，并在发信执行前二次校验 `ICCID` 防止串卡。
 - **Telegram Bot 交互命令**：服务启动时自动通过 `setMyCommands` 注册命令菜单，支持长轮询接收 `/status`、`/devices`、`/send <卡别名/号码/ICCID/尾号> <收件人> <内容>`、`/alias <卡标识> <新别名> [备注]` 及 `/help`。
-- **本地命令行管理工具（CLI）**：守护进程自动监听本地 Unix Domain Socket（`/run/gammu-smsd-go/gammu-smsd-go.sock`，不暴露任何网络端口），在 Linux 终端可直接执行 `gammu-smsd-go status`、`gammu-smsd-go devices`、`gammu-smsd-go send`、`gammu-smsd-go alias`（均支持 `-json` 输出便于脚本/监控集成）。
+- **本地命令行管理工具（CLI）与交互式配置向导**：提供 `gammu-smsd-go wizard`（自动扫描本机 TTY、探测 SIM 卡 `ICCID`/本机号/`IMEI`、去重同模组双 AT 口、引导配置别名/MySQL/Telegram 并测试连通性）与 `gammu-smsd-go scan` 只读探测命令；守护进程同时监听本地 Unix Domain Socket（`/run/gammu-smsd-go/gammu-smsd-go.sock`，不暴露任何网络端口），支持 `status`、`devices`、`send`、`alias`（均支持 `-json` 输出）。
 
 ---
 
@@ -135,6 +135,11 @@ sudo journalctl -u gammu-smsd-go -f
 `gammu-smsd-go` 在以 Linux `systemd` 服务运行时，会自动创建本地控制 Unix Domain Socket（默认 `/run/gammu-smsd-go/gammu-smsd-go.sock`，非 root 前台调试回退至 `/tmp/gammu-smsd-go.sock`），支持在同一台主机上通过命令行直接与运行中的守护进程安全交互（不争抢串口句柄）：
 
 ```bash
+# 0. 交互式配置向导（推荐首次部署或新增 SIM 卡时运行）
+sudo gammu-smsd-go wizard                # 等价别名: init / setup / configure
+sudo gammu-smsd-go wizard -only sims     # 仅扫描串口并增改 SIM 卡 ICCID / 手机号 / 别名（保留现有 MySQL/Telegram 配置）
+sudo gammu-smsd-go scan                  # 只读扫描本机 TTY 串口与 SIM 卡 ICCID / IMEI（支持 -json）
+
 # 1. 查看服务整体状态（版本、运行时长、MySQL 健康度、Telegram 队列、全部串口状态）
 gammu-smsd-go status
 gammu-smsd-go status -json

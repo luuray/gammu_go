@@ -18,6 +18,7 @@ import (
 	"github.com/luuray/gammu_go/internal/gammu"
 	"github.com/luuray/gammu_go/internal/notifier"
 	"github.com/luuray/gammu_go/internal/store"
+	"github.com/luuray/gammu_go/internal/wizard"
 	"github.com/luuray/gammu_go/internal/worker"
 )
 
@@ -27,6 +28,17 @@ var (
 
 func main() {
 	rawArgs := os.Args[1:]
+	if subcmd, subArgs, ok := extractWizardOrScanArgs(rawArgs); ok {
+		cliCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		var code int
+		if wizard.IsWizardSubcommand(subcmd) {
+			code = wizard.RunWizardCLI(cliCtx, subArgs, os.Stdin, os.Stdout, os.Stderr, version, nil)
+		} else {
+			code = wizard.RunScanCLI(cliCtx, subArgs, os.Stdout, os.Stderr, nil)
+		}
+		stop()
+		os.Exit(code)
+	}
 	if shouldDispatchCLI(rawArgs) {
 		cliCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		code := control.RunCLI(cliCtx, rawArgs, os.Stdin, os.Stdout, os.Stderr, version, nil)
@@ -227,6 +239,33 @@ func main() {
 	st.Wait()
 
 	logger.Info("gammu-smsd-go stopped cleanly")
+}
+
+// extractWizardOrScanArgs checks whether argv invokes `wizard`/`init`/`setup`/`configure`
+// or `scan`/`probe`, forwarding any leading global flags (-config, -socket, -json) into subArgs.
+func extractWizardOrScanArgs(args []string) (string, []string, bool) {
+	var prefix []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !strings.HasPrefix(a, "-") {
+			if wizard.IsSubcommand(a) {
+				merged := make([]string, 0, len(prefix)+len(args)-i-1)
+				merged = append(merged, prefix...)
+				merged = append(merged, args[i+1:]...)
+				return a, merged, true
+			}
+			return "", nil, false
+		}
+		prefix = append(prefix, a)
+		switch a {
+		case "-socket", "--socket", "-config", "--config":
+			if i+1 < len(args) {
+				i++
+				prefix = append(prefix, args[i])
+			}
+		}
+	}
+	return "", nil, false
 }
 
 // shouldDispatchCLI inspects argv to determine whether the user invoked a CLI client
