@@ -67,7 +67,7 @@ GSM_Error gammu_go_open(const char *device, const char *connection, const char *
     /* Keep debug state strictly isolated per state machine to avoid global races across TTY workers. */
     GSM_Debug_Info *di = GSM_GetDebug(s);
     if (di != NULL) {
-        di->use_global = FALSE;
+        GSM_SetDebugGlobal(FALSE, di);
         if (debug_enabled) {
             GSM_SetDebugFileDescriptor(stderr, FALSE, di);
             GSM_SetDebugLevel("textalldate", di);
@@ -129,7 +129,7 @@ int gammu_go_is_disconnect_error(GSM_Error err) {
         case ERR_DEVICELOCKED:
         case ERR_DEVICEREADERROR:
         case ERR_DEVICEWRITEERROR:
-        case ERR_DEVICEPARITY:
+        case ERR_DEVICEPARITYERROR:
         case ERR_DEVICENOTWORK:
         case ERR_DEVICENOPERMISSION:
         case ERR_NOTCONNECTED:
