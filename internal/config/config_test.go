@@ -31,6 +31,9 @@ telegram:
 	if cfg.Service.StartupCheckTimeout != 8*time.Second {
 		t.Errorf("expected default startup_check_timeout 8s, got %v", cfg.Service.StartupCheckTimeout)
 	}
+	if mode, err := cfg.Service.ParseSocketFileMode(); err != nil || mode != 0o660 {
+		t.Errorf("expected default control_socket_mode 0660, got %o err=%v", mode, err)
+	}
 
 	d := cfg.Devices[0]
 	if d.Label != "sim1" {

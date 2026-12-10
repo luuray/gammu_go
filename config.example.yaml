@@ -9,6 +9,12 @@ service:
   # 启动后等待各 TTY 完成首次握手的汇总观察窗口（不会阻塞正常设备收信）。
   # 超时或首次连接失败的 TTY 会汇总告警，并在后台持续按退避策略自动重连。
   startup_check_timeout: 8s
+  # 本地命令行管理工具（status / devices / send / alias）通信所用的 Unix Domain Socket 路径。
+  # 留空自动选择 /run/gammu-smsd-go/gammu-smsd-go.sock（非 root 前台调试回退至 /tmp/gammu-smsd-go.sock）；
+  # 设为 "disabled" 可关闭本地控制 socket。
+  control_socket: ""
+  # Unix socket 文件权限（八进制字符串，默认 "0660" 允许 root 及 gammu-smsd 组用户访问）
+  control_socket_mode: "0660"
 
 # 物理 TTY 串口池：支持配置一个或多个串口，每个端口独立协程监听、互不影响。
 # 当重启或 USB 重枚举导致 ttyUSB0 / ttyUSB2 顺序互换时，服务会自动通过 AT 指令识别每口插着的 SIM 卡，

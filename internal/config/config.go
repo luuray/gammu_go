@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,6 +39,26 @@ type ServiceConfig struct {
 	// a consolidated summary / alert for any TTYs that failed initial connection.
 	// Workers are never blocked by this timeout and continue reconnecting in the background.
 	StartupCheckTimeout time.Duration `yaml:"startup_check_timeout"`
+	// ControlSocket specifies the Unix domain socket path exposed for CLI subcommands
+	// (status / devices / send / alias). Empty auto-selects /run/gammu-smsd-go/gammu-smsd-go.sock
+	// (falling back to /tmp/gammu-smsd-go.sock for non-root dev runs); "none"/"disabled" disables it.
+	ControlSocket string `yaml:"control_socket"`
+	// ControlSocketMode sets Unix file permissions on the control socket (octal string, default "0660").
+	ControlSocketMode string `yaml:"control_socket_mode"`
+}
+
+// ParseSocketFileMode parses ControlSocketMode as an octal Unix file mode (e.g. "0660" -> 0o660).
+func (s ServiceConfig) ParseSocketFileMode() (os.FileMode, error) {
+	raw := strings.TrimSpace(s.ControlSocketMode)
+	if raw == "" {
+		return 0o660, nil
+	}
+	cleaned := strings.TrimPrefix(strings.TrimPrefix(raw, "0o"), "0O")
+	v, err := strconv.ParseUint(cleaned, 8, 32)
+	if err != nil || v == 0 || v > 0o777 {
+		return 0, fmt.Errorf("invalid service.control_socket_mode %q (expected octal permissions such as \"0660\")", raw)
+	}
+	return os.FileMode(v), nil
 }
 
 // DeviceConfig defines a single TTY modem monitored by libgammu.
@@ -171,6 +192,12 @@ func (c *Config) ApplyDefaults() {
 
 	if c.Service.StartupCheckTimeout <= 0 {
 		c.Service.StartupCheckTimeout = 8 * time.Second
+	}
+	c.Service.ControlSocket = strings.TrimSpace(c.Service.ControlSocket)
+	if strings.TrimSpace(c.Service.ControlSocketMode) == "" {
+		c.Service.ControlSocketMode = "0660"
+	} else {
+		c.Service.ControlSocketMode = strings.TrimSpace(c.Service.ControlSocketMode)
 	}
 
 	for i := range c.Devices {
@@ -312,6 +339,10 @@ func (c *Config) Validate() error {
 	case "debug", "info", "warn", "error":
 	default:
 		return fmt.Errorf("invalid log.level %q (expected debug, info, warn, or error)", c.Log.Level)
+	}
+
+	if _, err := c.Service.ParseSocketFileMode(); err != nil {
+		return err
 	}
 
 	if len(c.Devices) == 0 {
