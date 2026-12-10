@@ -316,7 +316,7 @@ func TestStartupPartialTTYFailureAndLaterRecovery(t *testing.T) {
 	}, "sim1 SMS saved and startup degraded alert enqueued")
 
 	st.mu.Lock()
-	if st.savedSMS[0].PhoneID != "sim1" || st.savedSMS[0].FullText != "健康端口短信" {
+	if st.savedSMS[0].FullText != "健康端口短信" || st.savedSMS[0].DevicePort != "/dev/ttyUSB0" {
 		t.Fatalf("unexpected sim1 SMS: %+v", st.savedSMS[0])
 	}
 	if !strings.Contains(st.alerts[0].Content, "未能成功监听") || !strings.Contains(st.alerts[0].Content, "/dev/ttyUSB2") {
@@ -340,17 +340,17 @@ func TestStartupPartialTTYFailureAndLaterRecovery(t *testing.T) {
 
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if st.savedSMS[1].PhoneID != "sim2" || st.savedSMS[1].FullText != "离线期间到达的短信" {
+	if st.savedSMS[1].FullText != "离线期间到达的短信" || st.savedSMS[1].DevicePort != "/dev/ttyUSB2" {
 		t.Fatalf("unexpected recovered sim2 SMS: %+v", st.savedSMS[1])
 	}
 	foundRecovery := false
 	for _, a := range st.alerts {
-		if a.PhoneID == "sim2" && strings.Contains(a.Content, "恢复连接") {
+		if a.DevicePort == "/dev/ttyUSB2" && strings.Contains(a.Content, "恢复连接") {
 			foundRecovery = true
 		}
 	}
 	if !foundRecovery {
-		t.Fatalf("expected recovery alert for sim2, got alerts=%+v", st.alerts)
+		t.Fatalf("expected recovery alert for /dev/ttyUSB2, got alerts=%+v", st.alerts)
 	}
 }
 
@@ -440,7 +440,7 @@ func TestRuntimeDisconnectByInodeChangeAndAutoReconnect(t *testing.T) {
 
 		st.mu.Lock()
 		saved := len(st.savedSMS)
-		offlineCount := st.offlineCalls["sim_hotplug"]
+		offlineCount := st.offlineCalls["IMEI-HOTPLUG"] + st.offlineCalls["sim_hotplug"]
 		st.mu.Unlock()
 
 		return firstClosed && offlineCount >= 1 && saved == 1
@@ -631,12 +631,12 @@ func TestManagerSendSMSOnlineOfflineUnknownAndDisconnect(t *testing.T) {
 		return len(snaps) == 2 && snaps[0].State == StateOnline && snaps[1].State == StateOffline
 	}, "sim1 online and sim2 offline")
 
-	// 1. Send SMS through online sim1
+	// 1. Send SMS through online sim1 (by SlotID)
 	outcome, err := mgr.SendSMS(ctx, "sim1", "+8613800138000", "你好，测试发送", "telegram:chat=1")
 	if err != nil {
 		t.Fatalf("Manager.SendSMS(sim1) failed: %v", err)
 	}
-	if outcome.PartsCount != 1 || outcome.MessageRef != 77 || outcome.PhoneID != "sim1" {
+	if outcome.PartsCount != 1 || outcome.MessageRef != 77 || outcome.Port != "/dev/ttyUSB0" {
 		t.Fatalf("unexpected SendSMS outcome: %+v", outcome)
 	}
 	st.mu.Lock()
@@ -645,9 +645,9 @@ func TestManagerSendSMSOnlineOfflineUnknownAndDisconnect(t *testing.T) {
 	}
 	st.mu.Unlock()
 
-	// 2. Send SMS through unknown device -> error lists valid IDs
-	if _, err := mgr.SendSMS(ctx, "sim99", "10086", "hi", "tg"); err == nil || !strings.Contains(err.Error(), "sim1") {
-		t.Fatalf("expected unknown device error listing sim1, got %v", err)
+	// 2. Send SMS through unknown device -> error lists currently online targets
+	if _, err := mgr.SendSMS(ctx, "sim99", "10086", "hi", "tg"); err == nil || !strings.Contains(err.Error(), "/dev/ttyUSB0") {
+		t.Fatalf("expected unknown device error listing online target, got %v", err)
 	}
 
 	// 3. Send SMS through offline sim2 -> fast error
@@ -762,12 +762,12 @@ func TestSIMIdentityCaptureAndReconnectRefresh(t *testing.T) {
 	}, "first SIM SMS received")
 
 	snap1 := w.Snapshot()
-	if snap1.ICCID != "89860011112222333344" || snap1.PhoneNumber != "+8613800138000" {
+	if snap1.ICCID != "89860011112222333344" || snap1.PhoneNumber != "+8613800138000" || snap1.PhoneID != "+8613800138000" {
 		t.Fatalf("unexpected first SIM snapshot: %+v", snap1)
 	}
 	st.mu.Lock()
-	if st.savedSMS[0].DeviceLabel != "测试卡槽 (+8613800138000)" {
-		t.Fatalf("expected DeviceLabel enriched with phone number, got %q", st.savedSMS[0].DeviceLabel)
+	if st.savedSMS[0].SIMNumber != "+8613800138000" || st.savedSMS[0].SIMICCID != "89860011112222333344" || st.savedSMS[0].PhoneID != "+8613800138000" {
+		t.Fatalf("expected SIMNumber/SIMICCID/PhoneID captured, got %+v", st.savedSMS[0])
 	}
 	st.mu.Unlock()
 
@@ -783,15 +783,192 @@ func TestSIMIdentityCaptureAndReconnectRefresh(t *testing.T) {
 	}, "second SIM SMS received after reconnect")
 
 	snap2 := w.Snapshot()
-	if snap2.ICCID != "89860499998888777766" || snap2.PhoneNumber != "" {
+	if snap2.ICCID != "89860499998888777766" || snap2.PhoneNumber != "" || snap2.PhoneID != "89860499998888777766" {
 		t.Fatalf("expected refreshed SIM snapshot after reconnect, got %+v", snap2)
 	}
 	st.mu.Lock()
-	if st.savedSMS[1].DeviceLabel != "测试卡槽 (ICCID:89860499998888777766)" {
-		t.Fatalf("expected DeviceLabel enriched with ICCID fallback, got %q", st.savedSMS[1].DeviceLabel)
+	if st.savedSMS[1].SIMICCID != "89860499998888777766" || st.savedSMS[1].SIMNumber != "" || st.savedSMS[1].PhoneID != "89860499998888777766" {
+		t.Fatalf("expected ICCID fallback PhoneID on IoT SIM, got %+v", st.savedSMS[1])
 	}
 	st.mu.Unlock()
 
 	cancel()
 	<-done
+}
+
+// TestTTYOrderSwapDynamicSIMRoutingAndStorage verifies end-to-end that when USB TTY port order
+// swaps (/dev/ttyUSB0 <-> /dev/ttyUSB2):
+//  1. Incoming SMS always persist with the SIM's stable EffectiveID (inbox.RecipientID), SIMICCID, and SIMNumber.
+//  2. Outbound Manager.SendSMS by alias ("yd"), supplemented phone number ("18600186000"), or ICCID tail
+//     dynamically routes to whichever TTY currently hosts that SIM card.
+//  3. Runtime BindSIMAlias persists to store and immediately enables `/send <new_alias> ...`.
+//  4. Ambiguous tail suffixes matching >=2 online SIMs are rejected safely.
+func TestTTYOrderSwapDynamicSIMRoutingAndStorage(t *testing.T) {
+	st := newMemStore()
+
+	var nodeMu sync.Mutex
+	nodes := map[string]NodeIdentity{
+		"/dev/ttyUSB0": {Dev: 1, Ino: 1000},
+		"/dev/ttyUSB2": {Dev: 1, Ino: 2000},
+	}
+	swapped := false
+
+	inspector := func(port string) (NodeIdentity, error) {
+		nodeMu.Lock()
+		defer nodeMu.Unlock()
+		return nodes[port], nil
+	}
+
+	simAInfo := gammu.DeviceInfo{
+		IMEI:        "IMEI-A",
+		ICCID:       "89860011112222339999", // 20-char ICCID ending in 9999
+		PhoneNumber: "+8613800138000",
+		Signal:      90,
+		NetName:     "CMCC",
+	}
+	simBInfo := gammu.DeviceInfo{
+		IMEI:        "IMEI-B",
+		ICCID:       "89860155556666779999", // Also ends in 9999 to test ambiguity rejection!
+		PhoneNumber: "",                     // Empty on SIM -> supplemented from sims[] config (+8618600186000)
+		Signal:      85,
+		NetName:     "CUCC",
+	}
+
+	modemA1 := &mockModem{
+		info: simAInfo,
+		groups: []gammu.LinkedSMSGroup{
+			{DecodedText: "换口前主卡短信", Parts: []gammu.RawSMSPart{{Location: 1, SenderNumber: "10086", Text: "换口前主卡短信"}}},
+		},
+	}
+	modemB1 := &mockModem{info: simBInfo}
+
+	modemA2 := &mockModem{
+		info: simAInfo,
+		groups: []gammu.LinkedSMSGroup{
+			{DecodedText: "换口后主卡短信", Parts: []gammu.RawSMSPart{{Location: 2, SenderNumber: "10086", Text: "换口后主卡短信"}}},
+		},
+	}
+	modemB2 := &mockModem{info: simBInfo}
+
+	factory := &mockFactory{
+		openFn: func(opts gammu.OpenOptions) (gammu.Modem, error) {
+			nodeMu.Lock()
+			isSwapped := swapped
+			nodeMu.Unlock()
+			if !isSwapped {
+				if opts.Port == "/dev/ttyUSB0" {
+					return modemA1, nil
+				}
+				return modemB1, nil
+			}
+			// After swap: SIM B moved to /dev/ttyUSB0, SIM A moved to /dev/ttyUSB2!
+			if opts.Port == "/dev/ttyUSB0" {
+				return modemB2, nil
+			}
+			return modemA2, nil
+		},
+	}
+
+	cfg := &config.Config{
+		Service: config.ServiceConfig{StartupCheckTimeout: 100 * time.Millisecond},
+		Devices: []config.DeviceConfig{
+			// Note: NO phone_id / label hardcoded on physical TTY ports!
+			{Port: "/dev/ttyUSB0", Connection: "at115200", PollInterval: 20 * time.Millisecond, HeartbeatInterval: 200 * time.Millisecond, ReconnectBackoff: 15 * time.Millisecond, MaxReconnectBackoff: 30 * time.Millisecond, MaxConsecutiveErrors: 2, MultipartTimeout: time.Second, SendTimeout: 5 * time.Second},
+			{Port: "/dev/ttyUSB2", Connection: "at115200", PollInterval: 20 * time.Millisecond, HeartbeatInterval: 200 * time.Millisecond, ReconnectBackoff: 15 * time.Millisecond, MaxReconnectBackoff: 30 * time.Millisecond, MaxConsecutiveErrors: 2, MultipartTimeout: time.Second, SendTimeout: 5 * time.Second},
+		},
+		SIMs: []config.SIMProfileConfig{
+			{ID: "cmcc_main", Alias: "yd", Aliases: []string{"yd", "main"}, Label: "移动主卡", ICCID: "89860011112222339999", PhoneNumber: "+8613800138000"},
+			{ID: "cucc_sub", Alias: "lt", Aliases: []string{"lt"}, Label: "联通副卡", ICCID: "89860155556666779999", PhoneNumber: "+8618600186000"},
+		},
+	}
+
+	mgr := NewManager(cfg, factory, st, nil, WorkerOptions{
+		EnqueueSMSPush:     true,
+		NotifyDeviceEvents: false,
+		NodeInspector:      inspector,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+
+	// Wait for initial connection & first SMS on SIM A (/dev/ttyUSB0).
+	waitUntil(t, 2*time.Second, func() bool {
+		st.mu.Lock()
+		saved := len(st.savedSMS)
+		st.mu.Unlock()
+		snaps := mgr.Snapshots()
+		return saved == 1 && len(snaps) == 2 && snaps[0].State == StateOnline && snaps[1].State == StateOnline
+	}, "initial ports online and SIM A SMS saved")
+
+	// Before swap: `/send yd` routes to /dev/ttyUSB0; ambiguous tail "9999" is rejected!
+	outBefore, err := mgr.SendSMS(ctx, "yd", "10086", "before swap", "tg")
+	if err != nil {
+		t.Fatalf("SendSMS(yd) before swap failed: %v", err)
+	}
+	if outBefore.Port != "/dev/ttyUSB0" || outBefore.PhoneID != "cmcc_main" {
+		t.Fatalf("expected yd on /dev/ttyUSB0 before swap, got %+v", outBefore)
+	}
+	if _, err := mgr.SendSMS(ctx, "9999", "10086", "ambiguous", "tg"); err == nil || !strings.Contains(err.Error(), "同时匹配到 2 张") {
+		t.Fatalf("expected ambiguity error for tail 9999, got %v", err)
+	}
+
+	// Simulate USB hub reset swapping /dev/ttyUSB0 <-> /dev/ttyUSB2!
+	nodeMu.Lock()
+	swapped = true
+	nodes["/dev/ttyUSB0"] = NodeIdentity{Dev: 1, Ino: 1001}
+	nodes["/dev/ttyUSB2"] = NodeIdentity{Dev: 1, Ino: 2001}
+	nodeMu.Unlock()
+
+	// Wait until SIM A reconnects on /dev/ttyUSB2 and drains its second SMS.
+	waitUntil(t, 2*time.Second, func() bool {
+		st.mu.Lock()
+		saved := len(st.savedSMS)
+		st.mu.Unlock()
+		snaps := mgr.Snapshots()
+		return saved == 2 &&
+			snaps[0].State == StateOnline && snaps[0].PhoneID == "cucc_sub" &&
+			snaps[1].State == StateOnline && snaps[1].PhoneID == "cmcc_main"
+	}, "ports swapped and SIM A SMS saved from /dev/ttyUSB2")
+
+	// Verify incoming SMS after swap STILL saved under stable RecipientID "cmcc_main", with updated physical port /dev/ttyUSB2!
+	st.mu.Lock()
+	if st.savedSMS[1].PhoneID != "cmcc_main" || st.savedSMS[1].DevicePort != "/dev/ttyUSB2" || st.savedSMS[1].SIMICCID != "89860011112222339999" {
+		t.Fatalf("unexpected swapped incoming SMS record: %+v", st.savedSMS[1])
+	}
+	st.mu.Unlock()
+
+	// After swap: `/send yd` automatically follows SIM A to /dev/ttyUSB2!
+	outAfterA, err := mgr.SendSMS(ctx, "yd", "10086", "after swap A", "tg")
+	if err != nil {
+		t.Fatalf("SendSMS(yd) after swap failed: %v", err)
+	}
+	if outAfterA.Port != "/dev/ttyUSB2" || outAfterA.PhoneID != "cmcc_main" {
+		t.Fatalf("expected yd to follow SIM A onto /dev/ttyUSB2, got %+v", outAfterA)
+	}
+
+	// After swap: `/send 18600186000` (supplemented phone number, without +86!) follows SIM B onto /dev/ttyUSB0!
+	outAfterB, err := mgr.SendSMS(ctx, "18600186000", "10010", "after swap B", "tg")
+	if err != nil {
+		t.Fatalf("SendSMS(18600186000) after swap failed: %v", err)
+	}
+	if outAfterB.Port != "/dev/ttyUSB0" || outAfterB.PhoneID != "cucc_sub" {
+		t.Fatalf("expected 18600186000 to follow SIM B onto /dev/ttyUSB0, got %+v", outAfterB)
+	}
+
+	// Test runtime BindSIMAlias: bind new shortcut "boss" to SIM A via its current port /dev/ttyUSB2, then send via "boss"!
+	bound, boundPort, err := mgr.BindSIMAlias(ctx, "/dev/ttyUSB2", "boss", "老板专线")
+	if err != nil {
+		t.Fatalf("BindSIMAlias failed: %v", err)
+	}
+	if bound.PrimaryAlias != "boss" || boundPort != "/dev/ttyUSB2" {
+		t.Fatalf("unexpected BindSIMAlias result: sim=%+v port=%q", bound, boundPort)
+	}
+	outBoss, err := mgr.SendSMS(ctx, "boss", "10086", "via runtime alias", "tg")
+	if err != nil || outBoss.Port != "/dev/ttyUSB2" || outBoss.DeviceLabel != "老板专线" {
+		t.Fatalf("SendSMS(boss) failed: out=%+v err=%v", outBoss, err)
+	}
+
+	cancel()
+	mgr.Wait()
 }

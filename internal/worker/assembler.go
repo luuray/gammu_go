@@ -138,6 +138,12 @@ func (a *MultipartAssembler) PendingCount() int {
 	return len(a.firstSeen)
 }
 
+// Reset clears all in-memory multipart timers (called on TTY disconnect so stale timers
+// from a previous SIM never affect a different SIM that later enumerates onto this port).
+func (a *MultipartAssembler) Reset() {
+	a.firstSeen = make(map[multipartKey]time.Time)
+}
+
 func buildReadyMessage(decodedText string, parts []gammu.RawSMSPart, expectedParts int, incomplete bool) ReadyMessage {
 	first := parts[0]
 

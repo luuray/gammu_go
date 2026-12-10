@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
-	"strings"
 	"sync"
 	"time"
 
@@ -25,10 +24,13 @@ const (
 	StateOffline  DeviceState = "offline"
 )
 
-// DeviceStatusSnapshot is a thread-safe snapshot of a worker's health.
+// DeviceStatusSnapshot is a thread-safe snapshot of a worker's health and current SIM binding.
 type DeviceStatusSnapshot struct {
-	PhoneID           string
-	Label             string
+	SlotID            string   // Physical port slot fallback ID (devices[].phone_id or ttyUSBx)
+	PhoneID           string   // Dynamically resolved SIM EffectiveID (used for inbox/sentitems/phones)
+	Label             string   // Dynamically resolved SIM display label
+	PrimaryAlias      string   // Preferred short alias/token for Telegram `/send <alias> ...`
+	Aliases           []string // All aliases bound to the currently mounted SIM
 	Port              string
 	State             DeviceState
 	BootAttemptDone   bool
@@ -46,20 +48,24 @@ type DeviceStatusSnapshot struct {
 
 // SendSMSRequest specifies an outbound SMS dispatched to a particular TTY DeviceWorker.
 type SendSMSRequest struct {
-	Recipient string
-	Text      string
-	CreatorID string
+	Recipient     string
+	Text          string
+	CreatorID     string
+	ExpectedICCID string // TOCTOU guard: abort if a different SIM card swapped onto this TTY while queued
 }
 
 // SendSMSOutcome reports the result of an outbound SMS transmission.
 type SendSMSOutcome struct {
-	PhoneID     string
-	DeviceLabel string
-	Port        string
-	Recipient   string
-	PartsCount  int
-	MessageRef  int
-	Duration    time.Duration
+	PhoneID      string
+	DeviceLabel  string
+	PrimaryAlias string
+	SIMICCID     string
+	SIMNumber    string
+	Port         string
+	Recipient    string
+	PartsCount   int
+	MessageRef   int
+	Duration     time.Duration
 }
 
 type workerSendJob struct {
@@ -79,6 +85,7 @@ type WorkerOptions struct {
 	NotifyDeviceEvents  bool
 	DeviceAlertCooldown time.Duration
 	NodeInspector       NodeInspector
+	SIMResolver         *SIMResolver
 	TriggerNotifier     func()
 	NowFunc             func() time.Time
 	LockOSThread        bool
@@ -86,8 +93,8 @@ type WorkerOptions struct {
 
 // DeviceWorker owns a single TTY port and libgammu GSM_StateMachine lifecycle,
 // handling non-blocking startup retries, runtime disconnect detection (device node
-// inode/presence checks + libgammu error thresholds), multipart SMS assembly,
-// atomic MySQL persistence, and SIM slot cleanup.
+// inode/presence checks + libgammu error thresholds), dynamic SIM identity resolution,
+// multipart SMS assembly, atomic MySQL persistence, and SIM slot cleanup.
 type DeviceWorker struct {
 	cfg           config.DeviceConfig
 	factory       gammu.ModemFactory
@@ -95,6 +102,7 @@ type DeviceWorker struct {
 	logger        *slog.Logger
 	opts          WorkerOptions
 	nodeInspector NodeInspector
+	resolver      *SIMResolver
 	now           func() time.Time
 	assembler     *MultipartAssembler
 
@@ -104,13 +112,13 @@ type DeviceWorker struct {
 
 	statusMu sync.RWMutex
 	status   DeviceStatusSnapshot
+	lastInfo gammu.DeviceInfo
 
 	// Single-goroutine runtime state (only accessed inside Run).
 	modem              gammu.Modem
 	connectedNode      NodeIdentity
 	lastIMEI           string
-	lastICCID          string
-	lastPhoneNumber    string
+	activeSIM          ResolvedSIM
 	consecutiveErrors  int
 	backoff            time.Duration
 	needsRecoveryAlert bool
@@ -140,25 +148,43 @@ func NewDeviceWorker(
 	if opts.DeviceAlertCooldown <= 0 {
 		opts.DeviceAlertCooldown = time.Minute
 	}
+	resolver := opts.SIMResolver
+	if resolver == nil {
+		resolver = NewSIMResolver(nil, nil)
+	}
+
+	slotID := cfg.SlotID()
+	slotLabel := cfg.Label
+	if slotLabel == "" {
+		slotLabel = slotID
+	}
 
 	return &DeviceWorker{
 		cfg:           cfg,
 		factory:       factory,
 		store:         st,
-		logger:        logger.With("phone_id", cfg.PhoneID, "port", cfg.Port),
+		logger:        logger.With("slot", slotID, "port", cfg.Port),
 		opts:          opts,
 		nodeInspector: inspector,
+		resolver:      resolver,
 		now:           nowFn,
 		assembler:     NewMultipartAssembler(cfg.MultipartTimeout),
 		bootDoneCh:    make(chan struct{}),
 		sendCh:        make(chan workerSendJob, 8),
 		backoff:       cfg.ReconnectBackoff,
+		activeSIM: ResolvedSIM{
+			EffectiveID:  slotID,
+			Label:        slotLabel,
+			PrimaryAlias: slotID,
+		},
 		status: DeviceStatusSnapshot{
-			PhoneID: cfg.PhoneID,
-			Label:   cfg.Label,
-			Port:    cfg.Port,
-			State:   StateStarting,
-			Signal:  -1,
+			SlotID:       slotID,
+			PhoneID:      slotID,
+			Label:        slotLabel,
+			PrimaryAlias: slotID,
+			Port:         cfg.Port,
+			State:        StateStarting,
+			Signal:       -1,
 		},
 	}
 }
@@ -167,7 +193,28 @@ func NewDeviceWorker(
 func (w *DeviceWorker) Snapshot() DeviceStatusSnapshot {
 	w.statusMu.RLock()
 	defer w.statusMu.RUnlock()
-	return w.status
+	snap := w.status
+	if len(w.status.Aliases) > 0 {
+		snap.Aliases = append([]string(nil), w.status.Aliases...)
+	}
+	return snap
+}
+
+// RefreshSIMIdentity re-applies SIMResolver to the worker's last probed DeviceInfo
+// (e.g. immediately after a user runs Telegram `/alias`).
+func (w *DeviceWorker) RefreshSIMIdentity() {
+	w.statusMu.Lock()
+	defer w.statusMu.Unlock()
+	if w.status.State != StateOnline {
+		return
+	}
+	resolved := w.resolver.Resolve(w.cfg, w.lastInfo)
+	w.status.PhoneID = resolved.EffectiveID
+	w.status.Label = resolved.Label
+	w.status.PrimaryAlias = resolved.PrimaryAlias
+	w.status.Aliases = append([]string(nil), resolved.Aliases...)
+	w.status.ICCID = resolved.ICCID
+	w.status.PhoneNumber = resolved.PhoneNumber
 }
 
 // BootAttemptDone returns a channel that closes as soon as the worker completes
@@ -288,8 +335,7 @@ func (w *DeviceWorker) tryConnect(ctx context.Context) error {
 	w.connectedNode = node
 	w.consecutiveErrors = 0
 	w.backoff = w.cfg.ReconnectBackoff
-	w.lastICCID = ""
-	w.lastPhoneNumber = ""
+	w.assembler.Reset()
 
 	info, infoErr := w.modem.ReadDeviceInfo()
 	if infoErr != nil {
@@ -301,20 +347,20 @@ func (w *DeviceWorker) tryConnect(ctx context.Context) error {
 			return infoErr
 		}
 		w.logger.Warn("initial device info query returned non-fatal error", "error", infoErr)
-	} else {
-		if info.IMEI != "" {
-			w.lastIMEI = info.IMEI
-		}
-		w.lastICCID = info.ICCID
-		w.lastPhoneNumber = info.PhoneNumber
 	}
+	if info.IMEI != "" {
+		w.lastIMEI = info.IMEI
+	}
+
+	resolved := w.resolver.Resolve(w.cfg, info)
+	w.activeSIM = resolved
 
 	timeoutSec := int(w.cfg.HeartbeatInterval.Seconds()) * 3
 	if timeoutSec < 60 {
 		timeoutSec = 60
 	}
 	if err := w.store.UpsertPhoneOnline(ctx, store.PhoneStatus{
-		PhoneID:        w.cfg.PhoneID,
+		PhoneID:        resolved.EffectiveID,
 		IMEI:           info.IMEI,
 		IMSI:           info.IMSI,
 		NetCode:        info.NetCode,
@@ -328,25 +374,33 @@ func (w *DeviceWorker) tryConnect(ctx context.Context) error {
 
 	w.statusMu.Lock()
 	wasRecovering := w.needsRecoveryAlert
+	w.lastInfo = info
 	w.status.State = StateOnline
 	w.status.ConnectedSince = w.now()
 	w.status.LastError = ""
 	w.status.ConsecutiveErrors = 0
+	w.status.PhoneID = resolved.EffectiveID
+	w.status.Label = resolved.Label
+	w.status.PrimaryAlias = resolved.PrimaryAlias
+	w.status.Aliases = append([]string(nil), resolved.Aliases...)
 	if info.IMEI != "" {
 		w.status.IMEI = info.IMEI
 	}
-	w.status.ICCID = info.ICCID
-	w.status.PhoneNumber = info.PhoneNumber
+	w.status.ICCID = resolved.ICCID
+	w.status.PhoneNumber = resolved.PhoneNumber
 	w.status.Signal = info.Signal
 	w.status.NetName = info.NetName
 	w.statusMu.Unlock()
 
 	w.logger.Info("TTY modem connected and listening",
 		"connection", w.cfg.Connection,
+		"sim_id", resolved.EffectiveID,
+		"alias", resolved.PrimaryAlias,
+		"label", resolved.Label,
 		"imei", info.IMEI,
 		"imsi", info.IMSI,
-		"iccid", info.ICCID,
-		"phone_number", info.PhoneNumber,
+		"iccid", resolved.ICCID,
+		"phone_number", resolved.PhoneNumber,
 		"signal", info.Signal,
 		"network", info.NetName,
 		"recovered", wasRecovering,
@@ -354,7 +408,7 @@ func (w *DeviceWorker) tryConnect(ctx context.Context) error {
 
 	if wasRecovering {
 		w.needsRecoveryAlert = false
-		w.enqueueRecoveryAlert(ctx, info)
+		w.enqueueRecoveryAlert(ctx, resolved, info)
 	}
 
 	// Drain any SMS accumulated on SIM card while offline immediately upon connection.
@@ -412,6 +466,22 @@ func (w *DeviceWorker) executeSendJob(ctx context.Context, job workerSendJob) {
 		return
 	}
 
+	// Re-resolve active SIM in case a runtime `/alias` was updated before this job ran.
+	w.statusMu.RLock()
+	lastInfo := w.lastInfo
+	w.statusMu.RUnlock()
+	active := w.resolver.Resolve(w.cfg, lastInfo)
+	w.activeSIM = active
+
+	// TOCTOU protection: ensure the SIM card currently mounted on this TTY matches what Manager routed to.
+	if job.req.ExpectedICCID != "" && config.CanonicalICCID(active.ICCID) != config.CanonicalICCID(job.req.ExpectedICCID) {
+		job.respCh <- workerSendResp{
+			err: fmt.Errorf("串口 %s 上的 SIM 卡已发生变更（期望 ICCID:%s，当前 ICCID:%s），为防止串卡发送已中止，请重试",
+				w.cfg.Port, job.req.ExpectedICCID, fallbackDash(active.ICCID)),
+		}
+		return
+	}
+
 	start := w.now()
 	res, err := w.modem.SendSMS(job.req.Recipient, job.req.Text, w.cfg.SendTimeout)
 	elapsed := w.now().Sub(start)
@@ -420,7 +490,7 @@ func (w *DeviceWorker) executeSendJob(ctx context.Context, job workerSendJob) {
 	}
 
 	rec := store.SentSMSRecord{
-		PhoneID:           w.cfg.PhoneID,
+		PhoneID:           active.EffectiveID,
 		IMEI:              w.lastIMEI,
 		DestinationNumber: job.req.Recipient,
 		Class:             -1,
@@ -452,6 +522,8 @@ func (w *DeviceWorker) executeSendJob(ctx context.Context, job workerSendJob) {
 	w.statusMu.Unlock()
 
 	w.logger.Info("outbound SMS sent successfully",
+		"sim_id", active.EffectiveID,
+		"alias", active.PrimaryAlias,
 		"recipient", job.req.Recipient,
 		"parts", res.PartsCount,
 		"mr", res.MessageRef,
@@ -461,13 +533,16 @@ func (w *DeviceWorker) executeSendJob(ctx context.Context, job workerSendJob) {
 
 	job.respCh <- workerSendResp{
 		outcome: SendSMSOutcome{
-			PhoneID:     w.cfg.PhoneID,
-			DeviceLabel: w.cfg.Label,
-			Port:        w.cfg.Port,
-			Recipient:   job.req.Recipient,
-			PartsCount:  res.PartsCount,
-			MessageRef:  res.MessageRef,
-			Duration:    elapsed,
+			PhoneID:      active.EffectiveID,
+			DeviceLabel:  active.Label,
+			PrimaryAlias: active.PrimaryAlias,
+			SIMICCID:     active.ICCID,
+			SIMNumber:    active.PhoneNumber,
+			Port:         w.cfg.Port,
+			Recipient:    job.req.Recipient,
+			PartsCount:   res.PartsCount,
+			MessageRef:   res.MessageRef,
+			Duration:     elapsed,
 		},
 	}
 }
@@ -505,15 +580,22 @@ func (w *DeviceWorker) pollOnce(ctx context.Context) {
 	readyMsgs := w.assembler.Process(groups, w.now())
 	w.statusMu.Lock()
 	w.status.PendingMultipart = w.assembler.PendingCount()
+	lastInfo := w.lastInfo
 	w.statusMu.Unlock()
+
+	active := w.resolver.Resolve(w.cfg, lastInfo)
+	w.activeSIM = active
+
 	for _, msg := range readyMsgs {
 		if ctx.Err() != nil {
 			return
 		}
 		inboxID, queueID, saveErr := w.store.SaveIncomingSMS(ctx, store.IncomingSMSRecord{
-			PhoneID:       w.cfg.PhoneID,
-			DeviceLabel:   formatDeviceLabelWithSIM(w.cfg.Label, w.lastPhoneNumber, w.lastICCID),
+			PhoneID:       active.EffectiveID,
+			DeviceLabel:   active.Label,
 			DevicePort:    w.cfg.Port,
+			SIMICCID:      active.ICCID,
+			SIMNumber:     active.PhoneNumber,
 			IMEI:          w.lastIMEI,
 			SenderNumber:  msg.SenderNumber,
 			SMSCNumber:    msg.SMSCNumber,
@@ -528,6 +610,7 @@ func (w *DeviceWorker) pollOnce(ctx context.Context) {
 		if saveErr != nil {
 			// Do NOT delete from SIM if MySQL commit failed; next poll will safely retry.
 			w.logger.Error("persist SMS to MySQL failed, keeping SMS on SIM for retry",
+				"sim_id", active.EffectiveID,
 				"sender", msg.SenderNumber,
 				"locations", msg.Locations,
 				"error", saveErr,
@@ -536,6 +619,8 @@ func (w *DeviceWorker) pollOnce(ctx context.Context) {
 		}
 
 		w.logger.Info("SMS persisted to MySQL",
+			"sim_id", active.EffectiveID,
+			"iccid", active.ICCID,
 			"inbox_id", inboxID,
 			"queue_id", queueID,
 			"sender", msg.SenderNumber,
@@ -574,27 +659,35 @@ func (w *DeviceWorker) heartbeatOnce(ctx context.Context) {
 	if info.IMEI != "" {
 		w.lastIMEI = info.IMEI
 	}
-	if info.ICCID != "" {
-		w.lastICCID = info.ICCID
+	w.statusMu.RLock()
+	prevInfo := w.lastInfo
+	w.statusMu.RUnlock()
+	if info.ICCID == "" {
+		info.ICCID = prevInfo.ICCID
 	}
-	if info.PhoneNumber != "" {
-		w.lastPhoneNumber = info.PhoneNumber
+	if info.PhoneNumber == "" {
+		info.PhoneNumber = prevInfo.PhoneNumber
 	}
+
+	resolved := w.resolver.Resolve(w.cfg, info)
+	w.activeSIM = resolved
+
 	w.statusMu.Lock()
+	w.lastInfo = info
 	w.status.ConsecutiveErrors = 0
 	w.status.Signal = info.Signal
+	w.status.PhoneID = resolved.EffectiveID
+	w.status.Label = resolved.Label
+	w.status.PrimaryAlias = resolved.PrimaryAlias
+	w.status.Aliases = append([]string(nil), resolved.Aliases...)
 	if info.NetName != "" {
 		w.status.NetName = info.NetName
 	}
 	if info.IMEI != "" {
 		w.status.IMEI = info.IMEI
 	}
-	if info.ICCID != "" {
-		w.status.ICCID = info.ICCID
-	}
-	if info.PhoneNumber != "" {
-		w.status.PhoneNumber = info.PhoneNumber
-	}
+	w.status.ICCID = resolved.ICCID
+	w.status.PhoneNumber = resolved.PhoneNumber
 	w.statusMu.Unlock()
 
 	timeoutSec := int(w.cfg.HeartbeatInterval.Seconds()) * 3
@@ -602,7 +695,7 @@ func (w *DeviceWorker) heartbeatOnce(ctx context.Context) {
 		timeoutSec = 60
 	}
 	if err := w.store.UpsertPhoneOnline(ctx, store.PhoneStatus{
-		PhoneID:        w.cfg.PhoneID,
+		PhoneID:        resolved.EffectiveID,
 		IMEI:           info.IMEI,
 		IMSI:           info.IMSI,
 		NetCode:        info.NetCode,
@@ -642,11 +735,15 @@ func (w *DeviceWorker) recordModemError(ctx context.Context, op string, err erro
 func (w *DeviceWorker) handleRuntimeDisconnect(ctx context.Context, reason string) {
 	w.logger.Error("TTY modem disconnected at runtime, closing handle and scheduling reconnect", "reason", reason)
 	w.closeDeadModem()
+	w.assembler.Reset()
+
+	prevSIM := w.activeSIM
 
 	w.statusMu.Lock()
 	w.status.State = StateOffline
 	w.status.LastError = reason
 	w.status.Signal = -1
+	w.status.PendingMultipart = 0
 	w.status.ReconnectCount++
 	w.statusMu.Unlock()
 
@@ -654,7 +751,7 @@ func (w *DeviceWorker) handleRuntimeDisconnect(ctx context.Context, reason strin
 
 	// Reflect offline state in Gammu's `phones` table.
 	dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	if err := w.store.MarkPhoneOffline(dbCtx, w.cfg.PhoneID, w.lastIMEI); err != nil {
+	if err := w.store.MarkPhoneOffline(dbCtx, prevSIM.EffectiveID, w.lastIMEI); err != nil {
 		w.logger.Warn("mark phone offline in MySQL failed", "error", err)
 	}
 	cancel()
@@ -664,10 +761,11 @@ func (w *DeviceWorker) handleRuntimeDisconnect(ctx context.Context, reason strin
 		now := w.now()
 		if w.lastOfflineAlertAt.IsZero() || now.Sub(w.lastOfflineAlertAt) >= w.opts.DeviceAlertCooldown {
 			w.lastOfflineAlertAt = now
-			content := fmt.Sprintf("🔌 运行期间串口连接已断开，后台正在自动重连。\n原因：%s", reason)
+			content := fmt.Sprintf("🔌 运行期间串口连接已断开，后台正在自动重连。\n断开前 SIM：%s（号码：%s ｜ ICCID：%s）\n原因：%s",
+				fallbackDash(prevSIM.Label), fallbackDash(prevSIM.PhoneNumber), fallbackDash(prevSIM.ICCID), reason)
 			if _, err := w.store.EnqueueDeviceAlert(ctx, store.DeviceAlertRecord{
-				PhoneID:     w.cfg.PhoneID,
-				DeviceLabel: w.cfg.Label,
+				PhoneID:     prevSIM.EffectiveID,
+				DeviceLabel: prevSIM.Label,
 				DevicePort:  w.cfg.Port,
 				AlertTime:   now,
 				Content:     content,
@@ -680,15 +778,15 @@ func (w *DeviceWorker) handleRuntimeDisconnect(ctx context.Context, reason strin
 	}
 }
 
-func (w *DeviceWorker) enqueueRecoveryAlert(ctx context.Context, info gammu.DeviceInfo) {
+func (w *DeviceWorker) enqueueRecoveryAlert(ctx context.Context, sim ResolvedSIM, info gammu.DeviceInfo) {
 	if !w.opts.NotifyDeviceEvents || ctx.Err() != nil {
 		return
 	}
-	content := fmt.Sprintf("✅ 串口已恢复连接并重新开始监听短信。\n本机号码：%s\nICCID：%s\nIMEI：%s\n信号：%d%%\n运营商：%s",
-		fallbackDash(info.PhoneNumber), fallbackDash(info.ICCID), fallbackDash(info.IMEI), info.Signal, fallbackDash(info.NetName))
+	content := fmt.Sprintf("✅ 串口已恢复连接并重新开始监听短信。\nSIM 标识：%s（别名：%s）\n本机号码：%s\nICCID：%s\nIMEI：%s\n信号：%d%%\n运营商：%s",
+		fallbackDash(sim.EffectiveID), fallbackDash(sim.PrimaryAlias), fallbackDash(sim.PhoneNumber), fallbackDash(sim.ICCID), fallbackDash(info.IMEI), info.Signal, fallbackDash(info.NetName))
 	if _, err := w.store.EnqueueDeviceAlert(ctx, store.DeviceAlertRecord{
-		PhoneID:     w.cfg.PhoneID,
-		DeviceLabel: w.cfg.Label,
+		PhoneID:     sim.EffectiveID,
+		DeviceLabel: sim.Label,
 		DevicePort:  w.cfg.Port,
 		AlertTime:   w.now(),
 		Content:     content,
@@ -719,7 +817,7 @@ func (w *DeviceWorker) shutdownModem() {
 		_ = w.modem.Close()
 		w.modem = nil
 		dbCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = w.store.MarkPhoneOffline(dbCtx, w.cfg.PhoneID, w.lastIMEI)
+		_ = w.store.MarkPhoneOffline(dbCtx, w.activeSIM.EffectiveID, w.lastIMEI)
 		cancel()
 	}
 }
@@ -750,20 +848,4 @@ func fallbackDash(s string) string {
 		return "-"
 	}
 	return s
-}
-
-func formatDeviceLabelWithSIM(label, phoneNumber, iccid string) string {
-	if phoneNumber != "" {
-		if !strings.Contains(label, phoneNumber) {
-			return fmt.Sprintf("%s (%s)", label, phoneNumber)
-		}
-		return label
-	}
-	if iccid != "" {
-		if !strings.Contains(label, iccid) {
-			return fmt.Sprintf("%s (ICCID:%s)", label, iccid)
-		}
-		return label
-	}
-	return label
 }
