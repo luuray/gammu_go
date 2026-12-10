@@ -65,6 +65,8 @@ func TestTelegramClientHTMLEscapingMultiChatAndChunking(t *testing.T) {
 		PhoneID:       "sim1",
 		DeviceLabel:   "测试<主卡>&1",
 		DevicePort:    "/dev/ttyUSB0",
+		SIMICCID:      "89860011112222333344",
+		SIMNumber:     "+8613800138000",
 		SenderNumber:  "+8610086",
 		ReceivingTime: time.Date(2026, 12, 9, 23, 0, 0, 0, time.Local),
 		Content:       "验证码 <123456> & 请勿泄露",
@@ -85,6 +87,9 @@ func TestTelegramClientHTMLEscapingMultiChatAndChunking(t *testing.T) {
 	}
 	if !strings.Contains(received[0].Text, "测试&lt;主卡&gt;&amp;1 [sim1]") {
 		t.Errorf("expected HTML-escaped device label, got: %s", received[0].Text)
+	}
+	if !strings.Contains(received[0].Text, "+8613800138000") || !strings.Contains(received[0].Text, "89860011112222333344") {
+		t.Errorf("expected SIM number and ICCID in SMS push card, got: %s", received[0].Text)
 	}
 
 	// Test >4000 rune chunking

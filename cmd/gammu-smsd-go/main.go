@@ -95,6 +95,9 @@ func main() {
 		TriggerNotifier:     triggerFn,
 		LockOSThread:        true,
 	})
+	if err := mgr.LoadAliasesFromStore(ctx); err != nil {
+		logger.Warn("load persisted SIM aliases from MySQL failed, continuing with config profiles only", "error", err)
+	}
 	mgr.Start(ctx)
 
 	var cmdHandler *notifier.CommandHandler
@@ -142,8 +145,11 @@ func (c *daemonController) DeviceSnapshots() []worker.DeviceStatusSnapshot { ret
 func (c *daemonController) QueueStats(ctx context.Context) (store.QueueStats, error) {
 	return c.store.GetQueueStats(ctx)
 }
-func (c *daemonController) SendSMS(ctx context.Context, phoneID, recipient, text, creatorID string) (worker.SendSMSOutcome, error) {
-	return c.mgr.SendSMS(ctx, phoneID, recipient, text, creatorID)
+func (c *daemonController) SendSMS(ctx context.Context, selector, recipient, text, creatorID string) (worker.SendSMSOutcome, error) {
+	return c.mgr.SendSMS(ctx, selector, recipient, text, creatorID)
+}
+func (c *daemonController) BindSIMAlias(ctx context.Context, selector, alias, label string) (worker.ResolvedSIM, string, error) {
+	return c.mgr.BindSIMAlias(ctx, selector, alias, label)
 }
 
 func newLogger(level string) *slog.Logger {

@@ -362,9 +362,15 @@ func formatTaskChunks(task store.NotificationTask) []string {
 	} else {
 		header.WriteString("<b>📩 新短信通知</b>\n")
 		header.WriteString("━━━━━━━━━━━━━━\n")
-		header.WriteString(fmt.Sprintf("<b>📱 设备：</b>%s\n", html.EscapeString(deviceDisplayName(task.DeviceLabel, task.PhoneID))))
+		header.WriteString(fmt.Sprintf("<b>💳 接收卡：</b>%s\n", html.EscapeString(deviceDisplayName(task.DeviceLabel, task.PhoneID))))
+		if task.SIMNumber != "" {
+			header.WriteString(fmt.Sprintf("<b>📞 本机号：</b><code>%s</code>\n", html.EscapeString(task.SIMNumber)))
+		}
+		if task.SIMICCID != "" {
+			header.WriteString(fmt.Sprintf("<b>🔢 ICCID：</b><code>%s</code>\n", html.EscapeString(task.SIMICCID)))
+		}
 		if task.DevicePort != "" {
-			header.WriteString(fmt.Sprintf("<b>🔌 端口：</b><code>%s</code>\n", html.EscapeString(task.DevicePort)))
+			header.WriteString(fmt.Sprintf("<b>🔌 物理口：</b><code>%s</code>\n", html.EscapeString(task.DevicePort)))
 		}
 		header.WriteString(fmt.Sprintf("<b>👤 发件人：</b><code>%s</code>\n", html.EscapeString(task.SenderNumber)))
 		header.WriteString(fmt.Sprintf("<b>🕒 时间：</b>%s\n", html.EscapeString(timeStr)))

@@ -21,9 +21,10 @@ var validRecipientRegexp = regexp.MustCompile(`^\+?[0-9]{3,20}$`)
 
 // DefaultBotCommands lists the commands registered with Telegram via setMyCommands.
 var DefaultBotCommands = []BotCommand{
-	{Command: "status", Description: "查看服务运行状态与所有 TTY 串口详情"},
-	{Command: "devices", Description: "列出可用发信设备 ID 与当前在线状态"},
-	{Command: "send", Description: "使用指定设备发短信: /send <设备ID> <号码> <内容>"},
+	{Command: "status", Description: "查看服务运行状态与各串口当前 SIM 卡详情"},
+	{Command: "devices", Description: "查看在线 SIM 卡别名、号码、ICCID 与挂载端口"},
+	{Command: "send", Description: "按 SIM 别名/号码/ICCID 发短信: /send <卡标识> <号码> <内容>"},
+	{Command: "alias", Description: "为 SIM 卡设置快捷发信别名: /alias <卡标识> <别名> [备注]"},
 	{Command: "help", Description: "查看机器人命令说明与使用示例"},
 }
 
@@ -41,7 +42,8 @@ type ServiceController interface {
 	InboxStorageMode() string
 	DeviceSnapshots() []worker.DeviceStatusSnapshot
 	QueueStats(ctx context.Context) (store.QueueStats, error)
-	SendSMS(ctx context.Context, phoneID, recipient, text, creatorID string) (worker.SendSMSOutcome, error)
+	SendSMS(ctx context.Context, selector, recipient, text, creatorID string) (worker.SendSMSOutcome, error)
+	BindSIMAlias(ctx context.Context, selector, alias, label string) (worker.ResolvedSIM, string, error)
 }
 
 // CommandHandler registers Bot commands via setMyCommands and long-polls getUpdates
@@ -226,6 +228,8 @@ func (h *CommandHandler) HandleMessage(ctx context.Context, msg *IncomingMessage
 		h.reply(ctx, chatID, msg.MessageID, h.buildDevicesReply())
 	case "send":
 		h.handleSendCommand(ctx, chatID, userID, msg, rest)
+	case "alias":
+		h.handleAliasCommand(ctx, chatID, msg.MessageID, rest)
 	case "help", "start":
 		h.reply(ctx, chatID, msg.MessageID, h.buildHelpReply())
 	default:
@@ -295,7 +299,15 @@ func (h *CommandHandler) buildStatusReply(ctx context.Context) string {
 			icon = "🔴 离线 (重连中)"
 		}
 		b.WriteString(fmt.Sprintf("<b>%s</b> %s\n", icon, html.EscapeString(deviceDisplayName(s.Label, s.PhoneID))))
-		b.WriteString(fmt.Sprintf("  端口：<code>%s</code>\n", html.EscapeString(s.Port)))
+		b.WriteString(fmt.Sprintf("  物理口：<code>%s</code>", html.EscapeString(s.Port)))
+		if s.State == worker.StateOnline && s.PrimaryAlias != "" {
+			aliasList := s.PrimaryAlias
+			if len(s.Aliases) > 1 {
+				aliasList = strings.Join(s.Aliases, ", ")
+			}
+			b.WriteString(fmt.Sprintf(" ｜ 发信别名：<code>%s</code>", html.EscapeString(aliasList)))
+		}
+		b.WriteString("\n")
 		if s.State == worker.StateOnline {
 			sigStr := "未知"
 			if s.Signal >= 0 {
@@ -342,17 +354,21 @@ func (h *CommandHandler) buildStatusReply(ctx context.Context) string {
 func (h *CommandHandler) buildDevicesReply() string {
 	snaps := h.ctrl.DeviceSnapshots()
 	var b strings.Builder
-	b.WriteString("<b>📱 可用 TTY 串口设备列表</b>\n")
+	b.WriteString("<b>📱 当前 SIM 卡与串口绑定列表</b>\n")
 	b.WriteString("━━━━━━━━━━━━━━\n")
 
-	exampleID := "sim1"
+	exampleTarget := "yd1"
 	pickedOnline := false
 	for i, s := range snaps {
-		if i == 0 {
-			exampleID = s.PhoneID
+		sendToken := s.PrimaryAlias
+		if sendToken == "" {
+			sendToken = s.PhoneID
 		}
-		if !pickedOnline && s.State == worker.StateOnline {
-			exampleID = s.PhoneID
+		if i == 0 && sendToken != "" {
+			exampleTarget = sendToken
+		}
+		if !pickedOnline && s.State == worker.StateOnline && sendToken != "" {
+			exampleTarget = sendToken
 			pickedOnline = true
 		}
 		dot := "🟡"
@@ -361,18 +377,69 @@ func (h *CommandHandler) buildDevicesReply() string {
 		} else if s.State == worker.StateOffline {
 			dot = "🔴"
 		}
-		simSuffix := ""
+
+		var meta []string
 		if s.PhoneNumber != "" {
-			simSuffix = fmt.Sprintf(" ｜ 号码: <code>%s</code>", html.EscapeString(s.PhoneNumber))
-		} else if s.ICCID != "" {
-			simSuffix = fmt.Sprintf(" ｜ ICCID: <code>%s</code>", html.EscapeString(s.ICCID))
+			meta = append(meta, "号码: <code>"+html.EscapeString(s.PhoneNumber)+"</code>")
 		}
-		b.WriteString(fmt.Sprintf("%s <code>%s</code> — %s (<code>%s</code>)%s\n",
-			dot, html.EscapeString(s.PhoneID), html.EscapeString(s.Label), html.EscapeString(s.Port), simSuffix))
+		if s.ICCID != "" {
+			meta = append(meta, "ICCID: <code>"+html.EscapeString(s.ICCID)+"</code>")
+		}
+		meta = append(meta, "物理口: <code>"+html.EscapeString(s.Port)+"</code>")
+
+		b.WriteString(fmt.Sprintf("%s <code>%s</code> — %s\n  %s\n",
+			dot, html.EscapeString(sendToken), html.EscapeString(s.Label), strings.Join(meta, " ｜ ")))
 	}
 	b.WriteString("━━━━━━━━━━━━━━\n")
-	b.WriteString(fmt.Sprintf("发信示例：\n<code>/send %s 10086 查询余额</code>", html.EscapeString(exampleID)))
+	b.WriteString("支持按 <b>别名 / SIM ID / 本机号 / ICCID / 唯一尾号 / 端口</b> 动态路由发信：\n")
+	b.WriteString(fmt.Sprintf("<code>/send %s 10086 CXLL</code>\n", html.EscapeString(exampleTarget)))
+	b.WriteString(fmt.Sprintf("绑定/修改别名：<code>/alias %s 新别名 备注名</code>", html.EscapeString(exampleTarget)))
 	return b.String()
+}
+
+func (h *CommandHandler) handleAliasCommand(ctx context.Context, chatID string, replyToMsgID int64, rest string) {
+	fields := strings.Fields(rest)
+	if len(fields) < 2 {
+		h.reply(ctx, chatID, replyToMsgID,
+			"<b>用法：</b><code>/alias &lt;卡标识/号码/ICCID/端口&gt; &lt;新别名&gt; [备注名]</code>\n"+
+				"示例：<code>/alias /dev/ttyUSB0 yd1 移动主卡</code>\n"+
+				"示例：<code>/alias 89860011112222333344 yd1</code>\n"+
+				"绑定后无论 TTY 顺序如何变化，均可直接使用 <code>/send yd1 10086 CXLL</code> 发信。\n"+
+				"发送 /devices 查看当前所有在线 SIM 卡。")
+		return
+	}
+
+	selector := fields[0]
+	alias := fields[1]
+	label := ""
+	if len(fields) >= 3 {
+		label = strings.Join(fields[2:], " ")
+	}
+
+	sim, port, err := h.ctrl.BindSIMAlias(ctx, selector, alias, label)
+	if err != nil {
+		h.reply(ctx, chatID, replyToMsgID,
+			fmt.Sprintf("<b>❌ 绑定 SIM 别名失败</b>\n原因：%s", html.EscapeString(err.Error())))
+		return
+	}
+
+	var b strings.Builder
+	b.WriteString("<b>✅ SIM 卡别名绑定成功</b>\n")
+	b.WriteString("━━━━━━━━━━━━━━\n")
+	b.WriteString(fmt.Sprintf("<b>🏷 快捷别名：</b><code>%s</code>\n", html.EscapeString(sim.PrimaryAlias)))
+	b.WriteString(fmt.Sprintf("<b>💳 卡名称：</b>%s\n", html.EscapeString(deviceDisplayName(sim.Label, sim.EffectiveID))))
+	if sim.PhoneNumber != "" {
+		b.WriteString(fmt.Sprintf("<b>📞 本机号：</b><code>%s</code>\n", html.EscapeString(sim.PhoneNumber)))
+	}
+	if sim.ICCID != "" {
+		b.WriteString(fmt.Sprintf("<b>🔢 ICCID：</b><code>%s</code>\n", html.EscapeString(sim.ICCID)))
+	}
+	if port != "" {
+		b.WriteString(fmt.Sprintf("<b>🔌 当前物理口：</b><code>%s</code>\n", html.EscapeString(port)))
+	}
+	b.WriteString("━━━━━━━━━━━━━━\n")
+	b.WriteString(fmt.Sprintf("现在可直接发信：<code>/send %s 10086 CXLL</code>", html.EscapeString(sim.PrimaryAlias)))
+	h.reply(ctx, chatID, replyToMsgID, b.String())
 }
 
 func (h *CommandHandler) handleSendCommand(ctx context.Context, chatID string, userID int64, msg *IncomingMessage, rest string) {
@@ -386,12 +453,12 @@ func (h *CommandHandler) handleSendCommand(ctx context.Context, chatID string, u
 		}
 	}
 
-	phoneID, recipient, smsText, ok := parseSendArgs(rest)
+	selector, recipient, smsText, ok := parseSendArgs(rest)
 	if !ok {
 		h.reply(ctx, chatID, msg.MessageID,
-			"<b>用法：</b><code>/send &lt;设备ID&gt; &lt;手机号&gt; &lt;短信内容&gt;</code>\n"+
-				"示例：<code>/send sim1_cmcc +8613800138000 您好，这是一条测试短信</code>\n"+
-				"发送 /devices 可查看所有可用设备 ID。")
+			"<b>用法：</b><code>/send &lt;SIM别名/号码/ICCID/尾号&gt; &lt;收件人号码&gt; &lt;短信内容&gt;</code>\n"+
+				"示例：<code>/send yd1 +8613800138000 您好，这是一条测试短信</code>\n"+
+				"发送 /devices 可查看所有在线 SIM 卡别名及挂载端口。")
 		return
 	}
 
@@ -405,35 +472,43 @@ func (h *CommandHandler) handleSendCommand(ctx context.Context, chatID string, u
 	sendCtx, cancel := context.WithTimeout(ctx, h.sendTimeout)
 	defer cancel()
 
-	outcome, err := h.ctrl.SendSMS(sendCtx, phoneID, recipient, smsText, creatorID)
+	outcome, err := h.ctrl.SendSMS(sendCtx, selector, recipient, smsText, creatorID)
 	if err != nil {
 		h.reply(ctx, chatID, msg.MessageID,
-			fmt.Sprintf("<b>❌ 短信发送失败</b>\n设备：<code>%s</code>\n收件人：<code>%s</code>\n原因：%s",
-				html.EscapeString(phoneID), html.EscapeString(recipient), html.EscapeString(err.Error())))
+			fmt.Sprintf("<b>❌ 短信发送失败</b>\n目标卡：<code>%s</code>\n收件人：<code>%s</code>\n原因：%s",
+				html.EscapeString(selector), html.EscapeString(recipient), html.EscapeString(err.Error())))
 		return
 	}
 
-	h.reply(ctx, chatID, msg.MessageID,
-		fmt.Sprintf("<b>✅ 短信发送成功</b>\n━━━━━━━━━━━━━━\n<b>📱 设备：</b>%s (<code>%s</code>)\n<b>👤 收件人：</b><code>%s</code>\n<b>🧩 拆分数：</b>%d 条\n<b>🔖 参考号：</b>%d\n<b>⏱ 耗时：</b>%s",
-			html.EscapeString(deviceDisplayName(outcome.DeviceLabel, outcome.PhoneID)),
-			html.EscapeString(outcome.Port),
-			html.EscapeString(outcome.Recipient),
-			outcome.PartsCount,
-			outcome.MessageRef,
-			html.EscapeString(outcome.Duration.Round(time.Millisecond).String()),
-		))
+	var b strings.Builder
+	b.WriteString("<b>✅ 短信发送成功</b>\n")
+	b.WriteString("━━━━━━━━━━━━━━\n")
+	b.WriteString(fmt.Sprintf("<b>💳 发送卡：</b>%s\n", html.EscapeString(deviceDisplayName(outcome.DeviceLabel, outcome.PhoneID))))
+	if outcome.SIMNumber != "" {
+		b.WriteString(fmt.Sprintf("<b>📞 本机号：</b><code>%s</code>\n", html.EscapeString(outcome.SIMNumber)))
+	}
+	if outcome.SIMICCID != "" {
+		b.WriteString(fmt.Sprintf("<b>🔢 ICCID：</b><code>%s</code>\n", html.EscapeString(outcome.SIMICCID)))
+	}
+	b.WriteString(fmt.Sprintf("<b>🔌 物理口：</b><code>%s</code>\n", html.EscapeString(outcome.Port)))
+	b.WriteString(fmt.Sprintf("<b>👤 收件人：</b><code>%s</code>\n", html.EscapeString(outcome.Recipient)))
+	b.WriteString(fmt.Sprintf("<b>🧩 拆分数：</b>%d 条\n", outcome.PartsCount))
+	b.WriteString(fmt.Sprintf("<b>🔖 参考号：</b>%d\n", outcome.MessageRef))
+	b.WriteString(fmt.Sprintf("<b>⏱ 耗时：</b>%s", html.EscapeString(outcome.Duration.Round(time.Millisecond).String())))
+	h.reply(ctx, chatID, msg.MessageID, b.String())
 }
 
 func (h *CommandHandler) buildHelpReply() string {
 	return "<b>🤖 gammu-smsd-go 机器人命令帮助</b>\n" +
 		"━━━━━━━━━━━━━━\n" +
-		"• /status — 查看服务运行时长、推送队列及所有 TTY 串口状态\n" +
-		"• /devices — 列出已配置的设备 ID 与在线状态\n" +
-		"• <code>/send &lt;设备ID&gt; &lt;手机号&gt; &lt;内容&gt;</code> — 使用指定串口设备发送短信（支持中文长短信与换行）\n" +
+		"• /status — 查看服务运行时长、推送队列及各串口当前 SIM 卡状态\n" +
+		"• /devices — 查看在线 SIM 卡别名、本机号、ICCID 与当前物理端口\n" +
+		"• <code>/send &lt;别名/号码/ICCID/尾号&gt; &lt;收件人&gt; &lt;内容&gt;</code> — 动态定位指定 SIM 卡发送短信（支持长短信与多行）\n" +
+		"• <code>/alias &lt;卡标识/端口&gt; &lt;新别名&gt; [备注]</code> — 为 SIM 卡绑定持久化快捷别名\n" +
 		"• /help — 查看本帮助信息\n" +
 		"━━━━━━━━━━━━━━\n" +
 		"<b>发信示例：</b>\n" +
-		"<code>/send sim1_cmcc 10086 CXLL</code>"
+		"<code>/send yd1 10086 CXLL</code>"
 }
 
 // parseCommandToken extracts the lowercase command name (stripping optional @botname)

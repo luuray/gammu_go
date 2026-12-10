@@ -30,6 +30,7 @@ type fakeServiceController struct {
 		creatorID string
 	}
 	sendFn func(ctx context.Context, phoneID, recipient, text, creatorID string) (worker.SendSMSOutcome, error)
+	bindFn func(ctx context.Context, selector, alias, label string) (worker.ResolvedSIM, string, error)
 }
 
 func (f *fakeServiceController) StartedAt() time.Time                     { return f.startedAt }
@@ -38,6 +39,18 @@ func (f *fakeServiceController) InboxStorageMode() string                 { retu
 func (f *fakeServiceController) DeviceSnapshots() []worker.DeviceStatusSnapshot { return f.snaps }
 func (f *fakeServiceController) QueueStats(context.Context) (store.QueueStats, error) {
 	return f.stats, nil
+}
+func (f *fakeServiceController) BindSIMAlias(ctx context.Context, selector, alias, label string) (worker.ResolvedSIM, string, error) {
+	if f.bindFn != nil {
+		return f.bindFn(ctx, selector, alias, label)
+	}
+	return worker.ResolvedSIM{
+		EffectiveID:  alias,
+		Label:        label,
+		PrimaryAlias: alias,
+		ICCID:        "89860011112222333344",
+		PhoneNumber:  "+8613800138000",
+	}, "/dev/ttyUSB0", nil
 }
 func (f *fakeServiceController) SendSMS(ctx context.Context, phoneID, recipient, text, creatorID string) (worker.SendSMSOutcome, error) {
 	f.mu.Lock()
@@ -53,13 +66,16 @@ func (f *fakeServiceController) SendSMS(ctx context.Context, phoneID, recipient,
 		return fn(ctx, phoneID, recipient, text, creatorID)
 	}
 	return worker.SendSMSOutcome{
-		PhoneID:     phoneID,
-		DeviceLabel: "主卡",
-		Port:        "/dev/ttyUSB0",
-		Recipient:   recipient,
-		PartsCount:  2,
-		MessageRef:  88,
-		Duration:    420 * time.Millisecond,
+		PhoneID:      phoneID,
+		DeviceLabel:  "主卡",
+		PrimaryAlias: "yd1",
+		SIMICCID:     "89860011112222333344",
+		SIMNumber:    "+8613800138000",
+		Port:         "/dev/ttyUSB0",
+		Recipient:    recipient,
+		PartsCount:   2,
+		MessageRef:   88,
+		Duration:     420 * time.Millisecond,
 	}, nil
 }
 
@@ -98,7 +114,7 @@ func TestTelegramClientSetMyCommandsAndGetUpdates(t *testing.T) {
 	if err := client.SetMyCommands(context.Background(), DefaultBotCommands); err != nil {
 		t.Fatalf("SetMyCommands failed: %v", err)
 	}
-	if len(registered.Commands) != 4 || registered.Commands[0].Command != "status" || registered.Commands[2].Command != "send" {
+	if len(registered.Commands) != 5 || registered.Commands[0].Command != "status" || registered.Commands[2].Command != "send" || registered.Commands[3].Command != "alias" {
 		t.Fatalf("unexpected registered commands: %+v", registered.Commands)
 	}
 
@@ -148,6 +164,8 @@ func TestCommandHandlerAuthStatusDevicesAndSend(t *testing.T) {
 			{
 				PhoneID:        "sim1",
 				Label:          "移动主卡",
+				PrimaryAlias:   "yd1",
+				Aliases:        []string{"yd1", "main"},
 				Port:           "/dev/ttyUSB0",
 				State:          worker.StateOnline,
 				ConnectedSince: now.Add(-1 * time.Hour),
@@ -233,10 +251,19 @@ func TestCommandHandlerAuthStatusDevicesAndSend(t *testing.T) {
 		Text:      "/send sim2 10010 test",
 	})
 
+	// 7. Authorized /alias binds a shortcut alias for a SIM card
+	h.HandleMessage(context.Background(), &IncomingMessage{
+		MessageID: 7,
+		From:      &MessageUser{ID: 10001},
+		Chat:      MessageChat{ID: -100999},
+		Date:      now.Unix(),
+		Text:      "/alias /dev/ttyUSB0 boss 老板卡",
+	})
+
 	mu.Lock()
 	defer mu.Unlock()
-	if len(replies) != 4 {
-		t.Fatalf("expected 4 replies, got %d", len(replies))
+	if len(replies) != 5 {
+		t.Fatalf("expected 5 replies, got %d", len(replies))
 	}
 
 	statusReply := replies[0].Text
@@ -244,13 +271,14 @@ func TestCommandHandlerAuthStatusDevicesAndSend(t *testing.T) {
 		!strings.Contains(statusReply, "860001111111111") ||
 		!strings.Contains(statusReply, "+8613800138000") ||
 		!strings.Contains(statusReply, "89860011112222333344") ||
+		!strings.Contains(statusReply, "yd1, main") ||
 		!strings.Contains(statusReply, "待发 1 ｜ 已发 50 ｜ 失败 0") ||
 		!strings.Contains(statusReply, "离线 (重连中)") {
 		t.Fatalf("unexpected /status reply:\n%s", statusReply)
 	}
 
 	sendOKReply := replies[1].Text
-	if !strings.Contains(sendOKReply, "短信发送成功") || !strings.Contains(sendOKReply, "2 条") {
+	if !strings.Contains(sendOKReply, "短信发送成功") || !strings.Contains(sendOKReply, "2 条") || !strings.Contains(sendOKReply, "89860011112222333344") {
 		t.Fatalf("unexpected /send success reply:\n%s", sendOKReply)
 	}
 
@@ -262,6 +290,11 @@ func TestCommandHandlerAuthStatusDevicesAndSend(t *testing.T) {
 	failReply := replies[3].Text
 	if !strings.Contains(failReply, "短信发送失败") || !strings.Contains(failReply, "当前不在线") {
 		t.Fatalf("expected /send failure reply, got:\n%s", failReply)
+	}
+
+	aliasReply := replies[4].Text
+	if !strings.Contains(aliasReply, "SIM 卡别名绑定成功") || !strings.Contains(aliasReply, "/send boss 10086 CXLL") {
+		t.Fatalf("expected /alias success reply, got:\n%s", aliasReply)
 	}
 
 	ctrl.mu.Lock()

@@ -8,7 +8,8 @@
 - **长短信（UDH）驻卡等待拼接**：分片未收齐前暂不删卡，收齐或超过 `multipart_timeout` 后完整拼合入库并一次性清理所有槽位。
 - **100% 兼容原版 Gammu MySQL 表结构**：复用 `gammu` / `inbox` / `phones` / `sentitems` 表，不破坏老库字段；同时用独立副表 `telegram_notify_queue` 实现**单事务入库后立即删 SIM 卡防满卡** + **Telegram 异步指数退避重试推送**。
 - **连接后自动 AT 识别 SIM 序列号（ICCID）与本机手机号**：每次 TTY 串口连接或断线重连时，通过 POSIX `termios` 依次自动探测 `AT+ICCID` / `AT+QCCID` / `AT+CCID` / `AT^ICCID?` / `AT+CRSM=176,12258,0,0,10`（3GPP `EF_ICCID` BCD 通用解码）获取 SIM 卡 ICCID，并尝试 `AT+CNUM` / `AT+CPBS="ON"` + `AT+CPBR=1,5`（以及 `libgammu` `MEM_ON` 回退）获取本机号码，随后彻底释放临时句柄交由 `libgammu` 独占接管；结果将自动呈现在启动日志、来信推送、恢复告警及 `/status`、`/devices` 命令中（也可通过 `devices[].iccid_at_cmd` / `number_at_cmd` 自定义专属模组指令）。
-- **Telegram Bot 交互命令**：服务启动时自动通过 `setMyCommands` 注册命令菜单，支持长轮询接收 `/status`（查看服务与所有 TTY 串口状态）、`/devices`（列出可用设备 ID）、`/send <设备ID> <手机号> <内容>`（使用指定串口设备发送短信并记录到 Gammu `sentitems` 表）及 `/help`。
+- **动态 SIM 身份绑定与防 TTY 漂移**：将物理 TTY 串口池（`devices:`）与逻辑 SIM 档案/别名（`sims:` 及运行时 `/alias` 命令）解耦；即使重启或 USB Hub 重置导致 `/dev/ttyUSB0` 与 `/dev/ttyUSB2` 顺序互换，收到短信写入 Gammu `inbox.RecipientID`、推送 Telegram 以及通过 `/send <别名/号码/ICCID/尾号>` 发信都能自动跟随真实的 SIM 卡而非死板绑定端口，并在发信执行前二次校验 `ICCID` 防止串卡。
+- **Telegram Bot 交互命令**：服务启动时自动通过 `setMyCommands` 注册命令菜单，支持长轮询接收 `/status`、`/devices`、`/send <卡别名/号码/ICCID/尾号> <收件人> <内容>`、`/alias <卡标识> <新别名> [备注]` 及 `/help`。
 
 ---
 
@@ -107,9 +108,10 @@ sudo journalctl -u gammu-smsd-go -f
 
 | 命令 | 说明 | 示例 |
 | --- | --- | --- |
-| `/status` | 查看服务版本、运行时长、MySQL 入库模式、推送队列统计，以及每个 TTY 设备的在线状态、IMEI、信号强度、运营商、重连次数与异常原因 | `/status` |
-| `/devices` | 简洁列出所有已配置设备 ID、名称、串口路径及在线状态 | `/devices` |
-| `/send <设备ID> <号码> <内容>` | 指定某个在线 TTY 设备发送短信（支持中文长短信自动 UDH 拆分、支持多行正文），并同步归档至 Gammu `sentitems` 表 | `/send sim1_cmcc +8613800138000 您好，测试短信` |
+| `/status` | 查看服务版本、运行时长、MySQL 入库模式、推送队列统计，以及每个 TTY 串口当前 SIM 卡的别名、本机号、ICCID、IMEI、信号与异常原因 | `/status` |
+| `/devices` | 查看当前所有 SIM 卡的快捷别名、本机号、ICCID 与实际挂载的物理串口 | `/devices` |
+| `/send <卡标识> <号码> <内容>` | 支持按 **SIM 别名 / SIM ID / 本机号 / ICCID / 唯一尾号(>=4位) / 当前端口** 动态定位目标卡所在 TTY 发送短信（支持中文长短信与多行正文，发信前二次校验 ICCID 防串卡），并归档至 Gammu `sentitems` 表 | `/send yd1 +8613800138000 您好，测试短信` |
+| `/alias <卡标识/端口> <新别名> [备注]` | 为指定 SIM 卡动态绑定或修改快捷别名（持久化到 MySQL `telegram_sim_aliases` 表，重启及 TTY 顺序变化后依然生效） | `/alias /dev/ttyUSB0 yd1 移动主卡` |
 | `/help` | 查看所有命令说明与发信示例 | `/help` |
 
 ### 权限与安全保护
