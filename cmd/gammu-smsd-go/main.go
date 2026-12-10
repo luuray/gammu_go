@@ -8,11 +8,13 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/luuray/gammu_go/internal/config"
+	"github.com/luuray/gammu_go/internal/control"
 	"github.com/luuray/gammu_go/internal/gammu"
 	"github.com/luuray/gammu_go/internal/notifier"
 	"github.com/luuray/gammu_go/internal/store"
@@ -24,9 +26,24 @@ var (
 )
 
 func main() {
-	configPath := flag.String("config", "config.yaml", "path to YAML configuration file")
-	showVersion := flag.Bool("version", false, "print version and exit")
-	flag.Parse()
+	rawArgs := os.Args[1:]
+	if shouldDispatchCLI(rawArgs) {
+		cliCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		code := control.RunCLI(cliCtx, rawArgs, os.Stdin, os.Stdout, os.Stderr, version, nil)
+		stop()
+		os.Exit(code)
+	}
+
+	// Support optional explicit "serve" / "daemon" subcommand while preserving default flag usage.
+	daemonArgs := rawArgs
+	if len(daemonArgs) > 0 && (strings.EqualFold(daemonArgs[0], "serve") || strings.EqualFold(daemonArgs[0], "daemon")) {
+		daemonArgs = daemonArgs[1:]
+	}
+
+	fs := flag.NewFlagSet("gammu-smsd-go", flag.ExitOnError)
+	configPath := fs.String("config", "config.yaml", "path to YAML configuration file")
+	showVersion := fs.Bool("version", false, "print version and exit")
+	_ = fs.Parse(daemonArgs)
 
 	if *showVersion {
 		fmt.Printf("gammu-smsd-go %s\n", version)
@@ -155,14 +172,32 @@ func main() {
 	st.StartMonitor(ctx)
 	mgr.Start(ctx)
 
+	ctrl := &daemonController{
+		mgr:       mgr,
+		store:     st,
+		version:   version,
+		inboxMode: cfg.MySQL.InboxStorageMode,
+	}
+
+	var ctrlServer *control.Server
+	if sockPath, enabled := control.ResolveDaemonSocketPath(cfg.Service.ControlSocket); enabled {
+		sockMode, err := cfg.Service.ParseSocketFileMode()
+		if err != nil {
+			logger.Error("invalid control socket mode", "error", err)
+			os.Exit(1)
+		}
+		ln, err := control.ListenUnixSafe(sockPath, sockMode)
+		if err != nil {
+			logger.Error("start local control unix socket failed", "socket", sockPath, "error", err)
+			os.Exit(1)
+		}
+		ctrlServer = control.NewServer(ctrl, sockPath, logger.With("component", "control"))
+		ctrlServer.Start(ln)
+		logger.Info("local CLI control socket listening", "socket", sockPath, "mode", fmt.Sprintf("%04o", sockMode))
+	}
+
 	var cmdHandler *notifier.CommandHandler
 	if cfg.Telegram.CommandsAreEnabled() && tgClient != nil {
-		ctrl := &daemonController{
-			mgr:       mgr,
-			store:     st,
-			version:   version,
-			inboxMode: cfg.MySQL.InboxStorageMode,
-		}
 		cmdHandler = notifier.NewCommandHandler(
 			cfg.Telegram,
 			tgClient,
@@ -173,8 +208,15 @@ func main() {
 	}
 
 	<-ctx.Done()
-	logger.Info("shutdown signal received, stopping Telegram commands, TTY workers, dispatcher, and DB monitor")
+	logger.Info("shutdown signal received, stopping control socket, Telegram commands, TTY workers, dispatcher, and DB monitor")
 
+	if ctrlServer != nil {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := ctrlServer.Shutdown(shutCtx); err != nil {
+			logger.Warn("shutdown local control socket failed", "error", err)
+		}
+		cancel()
+	}
 	if cmdHandler != nil {
 		cmdHandler.Wait()
 	}
@@ -185,6 +227,23 @@ func main() {
 	st.Wait()
 
 	logger.Info("gammu-smsd-go stopped cleanly")
+}
+
+// shouldDispatchCLI inspects argv to determine whether the user invoked a CLI client
+// subcommand (status/devices/ttys/sims/list/send/alias/version/help), allowing global
+// flags like -socket, -config, or -json to appear before the subcommand.
+func shouldDispatchCLI(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !strings.HasPrefix(a, "-") {
+			return control.IsCLISubcommand(a)
+		}
+		switch a {
+		case "-socket", "--socket", "-config", "--config":
+			i++ // skip flag value
+		}
+	}
+	return false
 }
 
 type daemonController struct {

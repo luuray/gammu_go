@@ -10,6 +10,7 @@
 - **连接后自动 AT 识别 SIM 序列号（ICCID）与本机手机号**：每次 TTY 串口连接或断线重连时，通过 POSIX `termios` 依次自动探测 `AT+ICCID` / `AT+QCCID` / `AT+CCID` / `AT^ICCID?` / `AT+CRSM=176,12258,0,0,10`（3GPP `EF_ICCID` BCD 通用解码）获取 SIM 卡 ICCID，并尝试 `AT+CNUM` / `AT+CPBS="ON"` + `AT+CPBR=1,5`（以及 `libgammu` `MEM_ON` 回退）获取本机号码，随后彻底释放临时句柄交由 `libgammu` 独占接管；结果将自动呈现在启动日志、来信推送、恢复告警及 `/status`、`/devices` 命令中（也可通过 `devices[].iccid_at_cmd` / `number_at_cmd` 自定义专属模组指令）。
 - **动态 SIM 身份绑定与防 TTY 漂移**：将物理 TTY 串口池（`devices:`）与逻辑 SIM 档案/别名（`sims:` 及运行时 `/alias` 命令）解耦；即使重启或 USB Hub 重置导致 `/dev/ttyUSB0` 与 `/dev/ttyUSB2` 顺序互换，收到短信写入 Gammu `inbox.RecipientID`、推送 Telegram 以及通过 `/send <别名/号码/ICCID/尾号>` 发信都能自动跟随真实的 SIM 卡而非死板绑定端口，并在发信执行前二次校验 `ICCID` 防止串卡。
 - **Telegram Bot 交互命令**：服务启动时自动通过 `setMyCommands` 注册命令菜单，支持长轮询接收 `/status`、`/devices`、`/send <卡别名/号码/ICCID/尾号> <收件人> <内容>`、`/alias <卡标识> <新别名> [备注]` 及 `/help`。
+- **本地命令行管理工具（CLI）**：守护进程自动监听本地 Unix Domain Socket（`/run/gammu-smsd-go/gammu-smsd-go.sock`，不暴露任何网络端口），在 Linux 终端可直接执行 `gammu-smsd-go status`、`gammu-smsd-go devices`、`gammu-smsd-go send`、`gammu-smsd-go alias`（均支持 `-json` 输出便于脚本/监控集成）。
 
 ---
 
@@ -121,7 +122,39 @@ sudo journalctl -u gammu-smsd-go -f
 
 ---
 
-## 六、常见问题排查
+## 六、命令行管理工具（CLI）
+
+`gammu-smsd-go` 在以 Linux `systemd` 服务运行时，会自动创建本地控制 Unix Domain Socket（默认 `/run/gammu-smsd-go/gammu-smsd-go.sock`，非 root 前台调试回退至 `/tmp/gammu-smsd-go.sock`），支持在同一台主机上通过命令行直接与运行中的守护进程安全交互（不争抢串口句柄）：
+
+```bash
+# 1. 查看服务整体状态（版本、运行时长、MySQL 健康度、Telegram 队列、全部串口状态）
+gammu-smsd-go status
+gammu-smsd-go status -json
+
+# 2. 列出当前 TTY 物理端口与 SIM 卡（别名、SIM ID、本机号、ICCID、运营商、信号、IMEI）的实时映射关系
+gammu-smsd-go devices          # 等价别名: ttys / sims / list
+gammu-smsd-go devices -json
+
+# 3. 使用指定 SIM 卡发送短信（支持按别名 / SIM ID / 本机号 / ICCID / 唯一尾号 / 端口动态路由）
+gammu-smsd-go send yd1 +8613800138000 "服务器巡检正常"
+gammu-smsd-go send -from yd1 -to 10086 -text "CXLL" -json
+
+# 也支持从标准输入读取多行短信内容（适合监控告警脚本调用）
+printf "告警主机: node-01\n磁盘使用率: 95%%\n" | gammu-smsd-go send yd1 13800138000 -
+
+# 4. 为 SIM 卡绑定持久化快捷发信别名（重启或 TTY 漂移后依然生效）
+gammu-smsd-go alias /dev/ttyUSB0 yd1 移动主卡
+```
+
+### 非 root 用户免 sudo 使用 CLI
+`systemd` 服务默认以 `0660` 权限创建 `/run/gammu-smsd-go/gammu-smsd-go.sock`（属组 `gammu-smsd`）。将日常运维账号加入 `gammu-smsd` 组后重新登录，即可无需 `sudo` 直接执行所有 CLI 命令：
+```bash
+sudo usermod -aG gammu-smsd <你的用户名>
+```
+
+---
+
+## 七、常见问题排查
 
 - **启动提示部分 TTY 未就绪**：请检查 `sudo ls -l /dev/ttyUSB*` 权限及用户是否在 `dialout` 组；确认没有同时运行原版 `gammu-smsd` 或 `ModemManager` 占用同一串口（建议停用 `ModemManager`：`sudo systemctl disable --now ModemManager`）。
 - **开启底层 AT 指令日志**：将 `log.level: "debug"` 且 `log.gammu_debug: true` 即可实时输出 `libgammu` 与模组的完整 AT 交互日志。

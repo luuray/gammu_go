@@ -10,6 +10,9 @@ User=gammu-smsd
 Group=gammu-smsd
 # Access to /dev/ttyUSB* / /dev/ttyACM* serial devices on Debian/Ubuntu (use uucp on RHEL/CentOS/Arch)
 SupplementaryGroups=dialout
+# Writable runtime directory for local CLI control socket (/run/gammu-smsd-go/gammu-smsd-go.sock)
+RuntimeDirectory=gammu-smsd-go
+RuntimeDirectoryMode=0755
 ExecStart=/usr/local/bin/gammu-smsd-go -config /etc/gammu-smsd-go/config.yaml
 Restart=always
 RestartSec=5
