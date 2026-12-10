@@ -647,3 +647,127 @@ func TestManagerSendSMSOnlineOfflineUnknownAndDisconnect(t *testing.T) {
 	cancel()
 	mgr.Wait()
 }
+
+// TestSIMIdentityCaptureAndReconnectRefresh verifies that ICCID and PhoneNumber queried on
+// TTY connect are stored in DeviceStatusSnapshot, attached to incoming SMS DeviceLabel,
+// and refreshed if the TTY reconnects with a different SIM card.
+func TestSIMIdentityCaptureAndReconnectRefresh(t *testing.T) {
+	st := newMemStore()
+
+	var nodeMu sync.Mutex
+	curNode := NodeIdentity{Dev: 1, Ino: 700}
+	inspector := func(string) (NodeIdentity, error) {
+		nodeMu.Lock()
+		defer nodeMu.Unlock()
+		return curNode, nil
+	}
+
+	modemFirst := &mockModem{
+		info: gammu.DeviceInfo{
+			IMEI:        "IMEI-SIM",
+			ICCID:       "89860011112222333344",
+			PhoneNumber: "+8613800138000",
+			Signal:      82,
+			NetName:     "CMCC",
+		},
+		groups: []gammu.LinkedSMSGroup{
+			{
+				DecodedText: "带本机号标识的短信",
+				Parts:       []gammu.RawSMSPart{{Location: 1, SenderNumber: "10086", Text: "带本机号标识的短信"}},
+			},
+		},
+	}
+	modemSecond := &mockModem{
+		info: gammu.DeviceInfo{
+			IMEI:        "IMEI-SIM",
+			ICCID:       "89860499998888777766",
+			PhoneNumber: "", // Simulates IoT SIM without MSISDN programmed
+			Signal:      90,
+			NetName:     "CMCC",
+		},
+		groups: []gammu.LinkedSMSGroup{
+			{
+				DecodedText: "仅带ICCID标识的短信",
+				Parts:       []gammu.RawSMSPart{{Location: 2, SenderNumber: "10086", Text: "仅带ICCID标识的短信"}},
+			},
+		},
+	}
+
+	var opens atomic.Int32
+	factory := &mockFactory{
+		openFn: func(opts gammu.OpenOptions) (gammu.Modem, error) {
+			if opens.Add(1) == 1 {
+				return modemFirst, nil
+			}
+			return modemSecond, nil
+		},
+	}
+
+	devCfg := config.DeviceConfig{
+		PhoneID:              "sim_id_test",
+		Label:                "测试卡槽",
+		Port:                 "/dev/ttyUSB5",
+		Connection:           "at115200",
+		PollInterval:         20 * time.Millisecond,
+		HeartbeatInterval:    200 * time.Millisecond,
+		ReconnectBackoff:     20 * time.Millisecond,
+		MaxReconnectBackoff:  50 * time.Millisecond,
+		MaxConsecutiveErrors: 2,
+		MultipartTimeout:     time.Second,
+	}
+
+	w := NewDeviceWorker(devCfg, factory, st, nil, WorkerOptions{
+		EnqueueSMSPush:      true,
+		NotifyDeviceEvents:  true,
+		DeviceAlertCooldown: 5 * time.Millisecond,
+		NodeInspector:       inspector,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Run(ctx)
+	}()
+
+	waitUntil(t, 2*time.Second, func() bool {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return len(st.savedSMS) == 1
+	}, "first SIM SMS received")
+
+	snap1 := w.Snapshot()
+	if snap1.ICCID != "89860011112222333344" || snap1.PhoneNumber != "+8613800138000" {
+		t.Fatalf("unexpected first SIM snapshot: %+v", snap1)
+	}
+	st.mu.Lock()
+	if st.savedSMS[0].DeviceLabel != "测试卡槽 (+8613800138000)" {
+		t.Fatalf("expected DeviceLabel enriched with phone number, got %q", st.savedSMS[0].DeviceLabel)
+	}
+	st.mu.Unlock()
+
+	// Trigger USB re-enumeration -> worker reconnects and picks up the swapped SIM's ICCID.
+	nodeMu.Lock()
+	curNode = NodeIdentity{Dev: 1, Ino: 701}
+	nodeMu.Unlock()
+
+	waitUntil(t, 2*time.Second, func() bool {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return len(st.savedSMS) == 2
+	}, "second SIM SMS received after reconnect")
+
+	snap2 := w.Snapshot()
+	if snap2.ICCID != "89860499998888777766" || snap2.PhoneNumber != "" {
+		t.Fatalf("expected refreshed SIM snapshot after reconnect, got %+v", snap2)
+	}
+	st.mu.Lock()
+	if st.savedSMS[1].DeviceLabel != "测试卡槽 (ICCID:89860499998888777766)" {
+		t.Fatalf("expected DeviceLabel enriched with ICCID fallback, got %q", st.savedSMS[1].DeviceLabel)
+	}
+	st.mu.Unlock()
+
+	cancel()
+	<-done
+}

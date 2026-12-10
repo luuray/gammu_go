@@ -7,6 +7,7 @@
   - 运行期间通过**设备节点 `(Dev, Ino)` 漂移检测** + **`libgammu` 错误分级判定**，实时捕获 USB 拔插、掉线重枚举、AT 假死等故障，立即释放失效句柄与串口锁、将 Gammu `phones` 表置为离线，并在硬件恢复后自动重连、排空离线期间滞留在 SIM 卡的短信。
 - **长短信（UDH）驻卡等待拼接**：分片未收齐前暂不删卡，收齐或超过 `multipart_timeout` 后完整拼合入库并一次性清理所有槽位。
 - **100% 兼容原版 Gammu MySQL 表结构**：复用 `gammu` / `inbox` / `phones` / `sentitems` 表，不破坏老库字段；同时用独立副表 `telegram_notify_queue` 实现**单事务入库后立即删 SIM 卡防满卡** + **Telegram 异步指数退避重试推送**。
+- **连接后自动 AT 识别 SIM 序列号（ICCID）与本机手机号**：每次 TTY 串口连接或断线重连时，通过 POSIX `termios` 依次自动探测 `AT+ICCID` / `AT+QCCID` / `AT+CCID` / `AT^ICCID?` / `AT+CRSM=176,12258,0,0,10`（3GPP `EF_ICCID` BCD 通用解码）获取 SIM 卡 ICCID，并尝试 `AT+CNUM` / `AT+CPBS="ON"` + `AT+CPBR=1,5`（以及 `libgammu` `MEM_ON` 回退）获取本机号码，随后彻底释放临时句柄交由 `libgammu` 独占接管；结果将自动呈现在启动日志、来信推送、恢复告警及 `/status`、`/devices` 命令中（也可通过 `devices[].iccid_at_cmd` / `number_at_cmd` 自定义专属模组指令）。
 - **Telegram Bot 交互命令**：服务启动时自动通过 `setMyCommands` 注册命令菜单，支持长轮询接收 `/status`（查看服务与所有 TTY 串口状态）、`/devices`（列出可用设备 ID）、`/send <设备ID> <手机号> <内容>`（使用指定串口设备发送短信并记录到 Gammu `sentitems` 表）及 `/help`。
 
 ---

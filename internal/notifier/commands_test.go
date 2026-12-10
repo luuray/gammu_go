@@ -152,6 +152,8 @@ func TestCommandHandlerAuthStatusDevicesAndSend(t *testing.T) {
 				State:          worker.StateOnline,
 				ConnectedSince: now.Add(-1 * time.Hour),
 				IMEI:           "860001111111111",
+				ICCID:          "89860011112222333344",
+				PhoneNumber:    "+8613800138000",
 				Signal:         85,
 				NetName:        "China Mobile",
 			},
@@ -240,6 +242,8 @@ func TestCommandHandlerAuthStatusDevicesAndSend(t *testing.T) {
 	statusReply := replies[0].Text
 	if !strings.Contains(statusReply, "在线 1 / 总计 2") ||
 		!strings.Contains(statusReply, "860001111111111") ||
+		!strings.Contains(statusReply, "+8613800138000") ||
+		!strings.Contains(statusReply, "89860011112222333344") ||
 		!strings.Contains(statusReply, "待发 1 ｜ 已发 50 ｜ 失败 0") ||
 		!strings.Contains(statusReply, "离线 (重连中)") {
 		t.Fatalf("unexpected /status reply:\n%s", statusReply)

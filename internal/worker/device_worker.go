@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,6 +37,8 @@ type DeviceStatusSnapshot struct {
 	ConsecutiveErrors int
 	ReconnectCount    int
 	IMEI              string
+	ICCID             string
+	PhoneNumber       string
 	Signal            int
 	NetName           string
 	PendingMultipart  int
@@ -106,6 +109,8 @@ type DeviceWorker struct {
 	modem              gammu.Modem
 	connectedNode      NodeIdentity
 	lastIMEI           string
+	lastICCID          string
+	lastPhoneNumber    string
 	consecutiveErrors  int
 	backoff            time.Duration
 	needsRecoveryAlert bool
@@ -264,10 +269,12 @@ func (w *DeviceWorker) tryConnect(ctx context.Context) error {
 	w.loggedMissingNode = false
 
 	modem, err := w.factory.Open(gammu.OpenOptions{
-		Port:       w.cfg.Port,
-		Connection: w.cfg.Connection,
-		Model:      w.cfg.Model,
-		Debug:      w.opts.GammuDebug,
+		Port:        w.cfg.Port,
+		Connection:  w.cfg.Connection,
+		Model:       w.cfg.Model,
+		Debug:       w.opts.GammuDebug,
+		ICCIDATCmd:  w.cfg.ICCIDATCmd,
+		NumberATCmd: w.cfg.NumberATCmd,
 	})
 	if err != nil {
 		reason := fmt.Sprintf("open libgammu connection failed: %v", err)
@@ -281,6 +288,8 @@ func (w *DeviceWorker) tryConnect(ctx context.Context) error {
 	w.connectedNode = node
 	w.consecutiveErrors = 0
 	w.backoff = w.cfg.ReconnectBackoff
+	w.lastICCID = ""
+	w.lastPhoneNumber = ""
 
 	info, infoErr := w.modem.ReadDeviceInfo()
 	if infoErr != nil {
@@ -292,8 +301,12 @@ func (w *DeviceWorker) tryConnect(ctx context.Context) error {
 			return infoErr
 		}
 		w.logger.Warn("initial device info query returned non-fatal error", "error", infoErr)
-	} else if info.IMEI != "" {
-		w.lastIMEI = info.IMEI
+	} else {
+		if info.IMEI != "" {
+			w.lastIMEI = info.IMEI
+		}
+		w.lastICCID = info.ICCID
+		w.lastPhoneNumber = info.PhoneNumber
 	}
 
 	timeoutSec := int(w.cfg.HeartbeatInterval.Seconds()) * 3
@@ -322,6 +335,8 @@ func (w *DeviceWorker) tryConnect(ctx context.Context) error {
 	if info.IMEI != "" {
 		w.status.IMEI = info.IMEI
 	}
+	w.status.ICCID = info.ICCID
+	w.status.PhoneNumber = info.PhoneNumber
 	w.status.Signal = info.Signal
 	w.status.NetName = info.NetName
 	w.statusMu.Unlock()
@@ -330,6 +345,8 @@ func (w *DeviceWorker) tryConnect(ctx context.Context) error {
 		"connection", w.cfg.Connection,
 		"imei", info.IMEI,
 		"imsi", info.IMSI,
+		"iccid", info.ICCID,
+		"phone_number", info.PhoneNumber,
 		"signal", info.Signal,
 		"network", info.NetName,
 		"recovered", wasRecovering,
@@ -495,7 +512,7 @@ func (w *DeviceWorker) pollOnce(ctx context.Context) {
 		}
 		inboxID, queueID, saveErr := w.store.SaveIncomingSMS(ctx, store.IncomingSMSRecord{
 			PhoneID:       w.cfg.PhoneID,
-			DeviceLabel:   w.cfg.Label,
+			DeviceLabel:   formatDeviceLabelWithSIM(w.cfg.Label, w.lastPhoneNumber, w.lastICCID),
 			DevicePort:    w.cfg.Port,
 			IMEI:          w.lastIMEI,
 			SenderNumber:  msg.SenderNumber,
@@ -557,6 +574,12 @@ func (w *DeviceWorker) heartbeatOnce(ctx context.Context) {
 	if info.IMEI != "" {
 		w.lastIMEI = info.IMEI
 	}
+	if info.ICCID != "" {
+		w.lastICCID = info.ICCID
+	}
+	if info.PhoneNumber != "" {
+		w.lastPhoneNumber = info.PhoneNumber
+	}
 	w.statusMu.Lock()
 	w.status.ConsecutiveErrors = 0
 	w.status.Signal = info.Signal
@@ -565,6 +588,12 @@ func (w *DeviceWorker) heartbeatOnce(ctx context.Context) {
 	}
 	if info.IMEI != "" {
 		w.status.IMEI = info.IMEI
+	}
+	if info.ICCID != "" {
+		w.status.ICCID = info.ICCID
+	}
+	if info.PhoneNumber != "" {
+		w.status.PhoneNumber = info.PhoneNumber
 	}
 	w.statusMu.Unlock()
 
@@ -655,8 +684,8 @@ func (w *DeviceWorker) enqueueRecoveryAlert(ctx context.Context, info gammu.Devi
 	if !w.opts.NotifyDeviceEvents || ctx.Err() != nil {
 		return
 	}
-	content := fmt.Sprintf("✅ 串口已恢复连接并重新开始监听短信。\nIMEI：%s\n信号：%d%%\n运营商：%s",
-		fallbackDash(info.IMEI), info.Signal, fallbackDash(info.NetName))
+	content := fmt.Sprintf("✅ 串口已恢复连接并重新开始监听短信。\n本机号码：%s\nICCID：%s\nIMEI：%s\n信号：%d%%\n运营商：%s",
+		fallbackDash(info.PhoneNumber), fallbackDash(info.ICCID), fallbackDash(info.IMEI), info.Signal, fallbackDash(info.NetName))
 	if _, err := w.store.EnqueueDeviceAlert(ctx, store.DeviceAlertRecord{
 		PhoneID:     w.cfg.PhoneID,
 		DeviceLabel: w.cfg.Label,
@@ -721,4 +750,20 @@ func fallbackDash(s string) string {
 		return "-"
 	}
 	return s
+}
+
+func formatDeviceLabelWithSIM(label, phoneNumber, iccid string) string {
+	if phoneNumber != "" {
+		if !strings.Contains(label, phoneNumber) {
+			return fmt.Sprintf("%s (%s)", label, phoneNumber)
+		}
+		return label
+	}
+	if iccid != "" {
+		if !strings.Contains(label, iccid) {
+			return fmt.Sprintf("%s (ICCID:%s)", label, iccid)
+		}
+		return label
+	}
+	return label
 }

@@ -309,10 +309,20 @@ func (h *CommandHandler) buildStatusReply(ctx context.Context) string {
 			if imeiStr == "" {
 				imeiStr = "-"
 			}
+			phoneStr := s.PhoneNumber
+			if phoneStr == "" {
+				phoneStr = "-"
+			}
+			iccidStr := s.ICCID
+			if iccidStr == "" {
+				iccidStr = "-"
+			}
 			connFor := now.Sub(s.ConnectedSince).Truncate(time.Second)
 			if connFor < 0 {
 				connFor = 0
 			}
+			b.WriteString(fmt.Sprintf("  号码：<code>%s</code> ｜ ICCID：<code>%s</code>\n",
+				html.EscapeString(phoneStr), html.EscapeString(iccidStr)))
 			b.WriteString(fmt.Sprintf("  运营商：%s ｜ 信号：%s ｜ IMEI：<code>%s</code>\n",
 				html.EscapeString(netStr), html.EscapeString(sigStr), html.EscapeString(imeiStr)))
 			b.WriteString(fmt.Sprintf("  在线时长：%s ｜ 重连次数：%d ｜ 待拼长短信：%d\n",
@@ -351,8 +361,14 @@ func (h *CommandHandler) buildDevicesReply() string {
 		} else if s.State == worker.StateOffline {
 			dot = "🔴"
 		}
-		b.WriteString(fmt.Sprintf("%s <code>%s</code> — %s (<code>%s</code>)\n",
-			dot, html.EscapeString(s.PhoneID), html.EscapeString(s.Label), html.EscapeString(s.Port)))
+		simSuffix := ""
+		if s.PhoneNumber != "" {
+			simSuffix = fmt.Sprintf(" ｜ 号码: <code>%s</code>", html.EscapeString(s.PhoneNumber))
+		} else if s.ICCID != "" {
+			simSuffix = fmt.Sprintf(" ｜ ICCID: <code>%s</code>", html.EscapeString(s.ICCID))
+		}
+		b.WriteString(fmt.Sprintf("%s <code>%s</code> — %s (<code>%s</code>)%s\n",
+			dot, html.EscapeString(s.PhoneID), html.EscapeString(s.Label), html.EscapeString(s.Port), simSuffix))
 	}
 	b.WriteString("━━━━━━━━━━━━━━\n")
 	b.WriteString(fmt.Sprintf("发信示例：\n<code>/send %s 10086 查询余额</code>", html.EscapeString(exampleID)))
