@@ -37,15 +37,18 @@ make build
 # 产出二进制：./bin/gammu-smsd-go
 ```
 
-也可以在 macOS/任意宿主机通过 Docker 构建真正的 Linux CGo 镜像或 `arm64` Debian 安装包：
+也可以在 macOS/任意宿主机通过 Docker 构建真正的 Linux CGo 镜像或 `amd64`/`arm64` Debian 安装包：
 ```bash
 make docker-build
 
-# 构建 aarch64 Debian .deb 安装包（同时兼容 Debian 13 libgammu8t64 与 Debian 12 libgammu8）
+# 构建 x86_64 (amd64) 与 aarch64 (arm64) Debian .deb 安装包（同时兼容 Debian 13 libgammu8t64 与 Debian 12 libgammu8）
+make package-deb-amd64
 make package-deb-arm64
 # 目标主机安装：
-sudo apt update && sudo apt install -y ./gammu-smsd-go_*_arm64.deb
+sudo apt update && sudo apt install -y ./gammu-smsd-go_*_<amd64|arm64>.deb
 ```
+
+仓库内置了 GitHub Actions 工作流（`.github/workflows/release-deb.yml`），每次推送至默认分支或 `v*` 标签时会自动编译并发布 `amd64`（`x86_64`）与 `arm64`（`aarch64`）的 `.deb` 包及 `SHA256SUMS` 到 GitHub Releases。
 
 ---
 

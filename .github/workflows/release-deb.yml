@@ -1,0 +1,241 @@
+name: Build and Release Debian Packages
+
+on:
+  push:
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-deb-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Compute Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      deb_version: ${{ steps.version.outputs.deb_version }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute Debian version and release tag
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            RAW_VER="${GITHUB_REF_NAME#v}"
+            DEB_VERSION="$(printf '%s' "${RAW_VER}" | tr '+/' '..')"
+            case "${DEB_VERSION}" in
+              [0-9]*) ;;
+              *) DEB_VERSION="0.0.0.${DEB_VERSION}" ;;
+            esac
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          else
+            COMMIT_COUNT="$(git rev-list --count HEAD)"
+            SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+            DEB_VERSION="0.1.${COMMIT_COUNT}.git.${SHORT_SHA}"
+            RELEASE_TAG="v0.1.${COMMIT_COUNT}-${SHORT_SHA}"
+          fi
+
+          echo "deb_version=${DEB_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "release_tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Computed DEB_VERSION=${DEB_VERSION}, RELEASE_TAG=${RELEASE_TAG}"
+
+  build-deb:
+    name: Build Debian Package (${{ matrix.label }} / ${{ matrix.arch }})
+    needs: meta
+    runs-on: ubuntu-latest
+    container:
+      image: golang:bookworm
+    env:
+      GOTOOLCHAIN: auto
+      DEB_VERSION: ${{ needs.meta.outputs.deb_version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            label: x86_64
+            goarch: amd64
+            cc: gcc
+            pkg_config_libdir: /usr/lib/x86_64-linux-gnu/pkgconfig
+          - arch: arm64
+            label: aarch64
+            goarch: arm64
+            cc: aarch64-linux-gnu-gcc
+            pkg_config_libdir: /usr/lib/aarch64-linux-gnu/pkgconfig
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure git safe.directory
+        run: git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+
+      - name: Cache Go modules and build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            /go/pkg/mod
+            /root/.cache/go-build
+          key: linux-${{ matrix.arch }}-go-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            linux-${{ matrix.arch }}-go-
+
+      - name: Install native CGo toolchain and libgammu-dev (amd64)
+        if: matrix.arch == 'amd64'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libgammu-dev
+
+      - name: Install multiarch CGo toolchain and libgammu-dev:arm64 (arm64)
+        if: matrix.arch == 'arm64'
+        run: |
+          dpkg --add-architecture arm64
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            gcc-aarch64-linux-gnu \
+            libc6-dev:arm64 \
+            pkg-config \
+            libgammu-dev:arm64
+
+      - name: Run CGo vet and unit tests (native amd64)
+        if: matrix.arch == 'amd64'
+        run: |
+          CGO_ENABLED=1 go vet ./...
+          CGO_ENABLED=1 go test -count=1 -race ./...
+
+      - name: Build Linux CGo binary (${{ matrix.arch }})
+        run: |
+          mkdir -p dist
+          PKG_CONFIG_LIBDIR="${{ matrix.pkg_config_libdir }}" \
+          CC="${{ matrix.cc }}" \
+          CGO_ENABLED=1 GOOS=linux GOARCH="${{ matrix.goarch }}" \
+            go build -v -trimpath \
+            -ldflags "-s -w -X main.version=${DEB_VERSION}" \
+            -o "dist/gammu-smsd-go-linux-${{ matrix.arch }}" \
+            ./cmd/gammu-smsd-go
+
+      - name: Package .deb (${{ matrix.arch }})
+        run: |
+          SRC_DIR="${PWD}" \
+          ARCH="${{ matrix.arch }}" \
+          DEB_VERSION="${DEB_VERSION}" \
+          BIN_PATH="${PWD}/dist/gammu-smsd-go-linux-${{ matrix.arch }}" \
+          OUT_DIR="${PWD}/dist" \
+            sh ./deploy/deb/build-deb.sh
+
+      - name: Verify .deb metadata (${{ matrix.arch }})
+        run: |
+          DEB_FILE="dist/gammu-smsd-go_${DEB_VERSION}_${{ matrix.arch }}.deb"
+          dpkg-deb --info "${DEB_FILE}"
+          dpkg-deb --contents "${DEB_FILE}"
+          dpkg-deb --field "${DEB_FILE}" Architecture | grep -Fx "${{ matrix.arch }}"
+          dpkg-deb --field "${DEB_FILE}" Version | grep -Fx "${DEB_VERSION}"
+
+      - name: Smoke test .deb install (native amd64)
+        if: matrix.arch == 'amd64'
+        run: |
+          DEB_FILE="./dist/gammu-smsd-go_${DEB_VERSION}_amd64.deb"
+          apt-get install -y "${DEB_FILE}"
+          gammu-smsd-go version
+          gammu-smsd-go version | grep -Fx "gammu-smsd-go ${DEB_VERSION}"
+          gammu-smsd-go help >/dev/null
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.arch }}
+          path: dist/gammu-smsd-go_${{ needs.meta.outputs.deb_version }}_${{ matrix.arch }}.deb
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs:
+      - meta
+      - build-deb
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && (
+        github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+        github.ref == 'refs/heads/main' ||
+        github.ref == 'refs/heads/master' ||
+        startsWith(github.ref, 'refs/tags/v')
+      ))
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      DEB_VERSION: ${{ needs.meta.outputs.deb_version }}
+      RELEASE_TAG: ${{ needs.meta.outputs.release_tag }}
+    steps:
+      - name: Download built .deb artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: deb-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd release-assets
+          AMD64_DEB="gammu-smsd-go_${DEB_VERSION}_amd64.deb"
+          ARM64_DEB="gammu-smsd-go_${DEB_VERSION}_arm64.deb"
+          test -f "${AMD64_DEB}"
+          test -f "${ARM64_DEB}"
+          sha256sum "${AMD64_DEB}" "${ARM64_DEB}" > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create or update GitHub Release
+        run: |
+          set -euo pipefail
+          NOTES_FILE="/tmp/release-notes.md"
+          cat <<EOF > "${NOTES_FILE}"
+          ### Debian Packages (\`${DEB_VERSION}\`)
+
+          Compatible with **Debian 13 Trixie / Ubuntu 24.04+** (\`libgammu8t64\`) and **Debian 12 Bookworm** (\`libgammu8\`).
+
+          | Target CPU | Debian Arch | Package |
+          | --- | --- | --- |
+          | \`x86_64\` | \`amd64\` | \`gammu-smsd-go_${DEB_VERSION}_amd64.deb\` |
+          | \`aarch64\` | \`arm64\` | \`gammu-smsd-go_${DEB_VERSION}_arm64.deb\` |
+
+          #### Quick Install
+          \`\`\`bash
+          sudo apt-get update
+          sudo apt-get install -y ./gammu-smsd-go_${DEB_VERSION}_<amd64|arm64>.deb
+          \`\`\`
+          EOF
+
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber \
+              release-assets/*.deb \
+              release-assets/SHA256SUMS
+          else
+            gh release create "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "gammu-smsd-go ${RELEASE_TAG}" \
+              --notes-file "${NOTES_FILE}" \
+              --generate-notes \
+              --latest \
+              release-assets/*.deb \
+              release-assets/SHA256SUMS
+          fi
