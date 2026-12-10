@@ -9,6 +9,7 @@
 *.dylib
 *.test
 *.out
+*.deb
 coverage.*
 
 # Sensitive runtime configurations (keep example templates tracked)

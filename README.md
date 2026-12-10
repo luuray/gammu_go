@@ -37,9 +37,14 @@ make build
 # 产出二进制：./bin/gammu-smsd-go
 ```
 
-也可以在 macOS/任意宿主机通过 Docker 构建真正的 Linux CGo 镜像：
+也可以在 macOS/任意宿主机通过 Docker 构建真正的 Linux CGo 镜像或 `arm64` Debian 安装包：
 ```bash
 make docker-build
+
+# 构建 aarch64 Debian .deb 安装包（同时兼容 Debian 13 libgammu8t64 与 Debian 12 libgammu8）
+make package-deb-arm64
+# 目标主机安装：
+sudo apt update && sudo apt install -y ./gammu-smsd-go_*_arm64.deb
 ```
 
 ---

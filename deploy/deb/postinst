@@ -1,0 +1,53 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        if ! getent group gammu-smsd >/dev/null 2>&1; then
+            groupadd --system gammu-smsd
+        fi
+
+        if ! getent passwd gammu-smsd >/dev/null 2>&1; then
+            useradd --system \
+                --gid gammu-smsd \
+                --home-dir /nonexistent \
+                --no-create-home \
+                --shell /usr/sbin/nologin \
+                gammu-smsd
+        fi
+
+        if getent group dialout >/dev/null 2>&1; then
+            usermod -a -G dialout gammu-smsd || true
+        fi
+
+        mkdir -p /etc/gammu-smsd-go
+        chown root:gammu-smsd /etc/gammu-smsd-go
+        chmod 0750 /etc/gammu-smsd-go
+
+        FIRST_CONFIG=0
+        if [ ! -e /etc/gammu-smsd-go/config.yaml ] && [ -f /etc/gammu-smsd-go/config.example.yaml ]; then
+            cp /etc/gammu-smsd-go/config.example.yaml /etc/gammu-smsd-go/config.yaml
+            chown root:gammu-smsd /etc/gammu-smsd-go/config.yaml
+            chmod 0640 /etc/gammu-smsd-go/config.yaml
+            FIRST_CONFIG=1
+        fi
+
+        if command -v systemctl >/dev/null 2>&1; then
+            if [ -d /run/systemd/system ]; then
+                systemctl daemon-reload >/dev/null 2>&1 || true
+            fi
+            systemctl enable gammu-smsd-go.service >/dev/null 2>&1 || true
+            if [ -d /run/systemd/system ] && systemctl is-active --quiet gammu-smsd-go.service; then
+                systemctl restart gammu-smsd-go.service >/dev/null 2>&1 || true
+            fi
+        fi
+
+        if [ "$FIRST_CONFIG" -eq 1 ]; then
+            echo "gammu-smsd-go: created /etc/gammu-smsd-go/config.yaml from template."
+            echo "Edit /etc/gammu-smsd-go/config.yaml and start the service with:"
+            echo "  sudo systemctl enable --now gammu-smsd-go"
+        fi
+        ;;
+esac
+
+exit 0
