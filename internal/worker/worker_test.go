@@ -77,6 +77,9 @@ func (m *memStore) RecordSentSMS(_ context.Context, rec store.SentSMSRecord) err
 func (m *memStore) GetQueueStats(context.Context) (store.QueueStats, error) {
 	return store.QueueStats{}, nil
 }
+func (m *memStore) DBHealth() store.DBHealthSnapshot {
+	return store.DBHealthSnapshot{Online: true, Migrated: true}
+}
 
 func (m *memStore) UpsertPhoneOnline(_ context.Context, st store.PhoneStatus) error {
 	m.mu.Lock()

@@ -2,10 +2,14 @@ package store
 
 import (
 	"context"
+	"database/sql/driver"
+	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/luuray/gammu_go/internal/config"
 )
 
@@ -313,6 +317,146 @@ func TestRecordSentSMSAndQueueStats(t *testing.T) {
 	aliases, err := st.ListSIMAliases(context.Background())
 	if err != nil || len(aliases) != 1 || aliases[0].Alias != "yd1" {
 		t.Fatalf("ListSIMAliases got %+v err=%v", aliases, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet sqlmock expectations: %v", err)
+	}
+}
+
+func TestNormalizeMySQLDSNTimeoutsAndLiveness(t *testing.T) {
+	raw := "smsd:secret@tcp(127.0.0.1:3306)/smsd?charset=utf8mb4&parseTime=true"
+	normalized := normalizeMySQLDSN(raw)
+	parsed, err := mysqldriver.ParseDSN(normalized)
+	if err != nil {
+		t.Fatalf("ParseDSN(normalized) failed: %v", err)
+	}
+	if parsed.Timeout != 5*time.Second || parsed.ReadTimeout != 15*time.Second || parsed.WriteTimeout != 15*time.Second {
+		t.Fatalf("expected default socket timeouts, got dial=%v read=%v write=%v", parsed.Timeout, parsed.ReadTimeout, parsed.WriteTimeout)
+	}
+	if !parsed.CheckConnLiveness {
+		t.Fatalf("expected CheckConnLiveness=true")
+	}
+
+	// Explicit user timeout must be preserved.
+	custom := "smsd:secret@tcp(127.0.0.1:3306)/smsd?timeout=9s&readTimeout=20s"
+	parsedCustom, err := mysqldriver.ParseDSN(normalizeMySQLDSN(custom))
+	if err != nil {
+		t.Fatalf("ParseDSN(custom) failed: %v", err)
+	}
+	if parsedCustom.Timeout != 9*time.Second || parsedCustom.ReadTimeout != 20*time.Second {
+		t.Fatalf("expected custom timeouts preserved, got dial=%v read=%v", parsedCustom.Timeout, parsedCustom.ReadTimeout)
+	}
+}
+
+func TestTransientDisconnectRetryDuringSaveIncomingSMS(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock.New: %v", err)
+	}
+	defer db.Close()
+
+	st := NewMySQLStore(db, config.InboxModeMerged, false)
+	st.opRetryBaseDelay = 5 * time.Millisecond
+	var evicted atomic.Int32
+	st.evictIdleFn = func() { evicted.Add(1) }
+	recvTime := time.Date(2026, 12, 10, 10, 50, 0, 0, time.Local)
+
+	// Attempt 1 fails with stale/broken MySQL connection error.
+	mock.ExpectBegin().WillReturnError(mysqldriver.ErrInvalidConn)
+
+	// Attempt 2 succeeds cleanly after dead idle connection eviction.
+	mock.ExpectBegin()
+	mock.ExpectExec(`INSERT INTO inbox`).
+		WithArgs(recvTime, EncodeUCS2Hex("重连后入库成功"), "10086", CodingUnicodeNoCompression, "", "", -1, "重连后入库成功", "cmcc_main").
+		WillReturnResult(sqlmock.NewResult(88, 1))
+	mock.ExpectExec(`UPDATE phones SET Received = Received \+ 1`).
+		WithArgs("tty:cmcc_main").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	inboxID, _, err := st.SaveIncomingSMS(context.Background(), IncomingSMSRecord{
+		PhoneID:       "cmcc_main",
+		ReceivingTime: recvTime,
+		SenderNumber:  "10086",
+		Class:         -1,
+		FullText:      "重连后入库成功",
+		EnqueuePush:   false,
+	})
+	if err != nil {
+		t.Fatalf("expected SaveIncomingSMS to recover via retry, got error: %v", err)
+	}
+	if inboxID != 88 {
+		t.Fatalf("expected inboxID 88, got %d", inboxID)
+	}
+	if evicted.Load() != 1 {
+		t.Fatalf("expected dead idle connection pool eviction once, got %d", evicted.Load())
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet sqlmock expectations: %v", err)
+	}
+}
+
+func TestBackgroundMonitorReconnectAndLazyAutoMigrate(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.MonitorPingsOption(true))
+	if err != nil {
+		t.Fatalf("sqlmock.New: %v", err)
+	}
+	defer db.Close()
+
+	st := NewMySQLStore(db, config.InboxModeMerged, false)
+	st.autoMigrate = true
+	st.healthInterval = 20 * time.Millisecond
+	st.health = DBHealthSnapshot{Online: false, Migrated: false, LastError: "connection refused"}
+	var evicted atomic.Int32
+	st.evictIdleFn = func() { evicted.Add(1) }
+
+	var reconnectedCount atomic.Int32
+	var lastOnlineState atomic.Bool
+	st.SetHooks(
+		func(context.Context) { reconnectedCount.Add(1) },
+		func(online bool, _ string) { lastOnlineState.Store(online) },
+	)
+
+	// First probe fails (MySQL still down).
+	mock.ExpectPing().WillReturnError(errors.New("dial tcp 127.0.0.1:3306: connect: connection refused"))
+
+	// Second probe succeeds -> triggers lazy AutoMigrate (all CREATE TABLE + 2 INFORMATION_SCHEMA checks).
+	mock.ExpectPing()
+	for range migrationStatements {
+		mock.ExpectExec(`.*`).WillReturnResult(sqlmock.NewResult(0, 0))
+	}
+	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM INFORMATION_SCHEMA\.COLUMNS`).
+		WithArgs("telegram_notify_queue", "sim_iccid").
+		WillReturnRows(sqlmock.NewRows([]string{"cnt"}).AddRow(1))
+	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM INFORMATION_SCHEMA\.COLUMNS`).
+		WithArgs("telegram_notify_queue", "sim_number").
+		WillReturnRows(sqlmock.NewRows([]string{"cnt"}).AddRow(1))
+
+	if ok := st.probeAndHeal(context.Background()); ok {
+		t.Fatalf("expected first probeAndHeal to fail")
+	}
+	if st.DBHealth().Online {
+		t.Fatalf("expected store to remain offline after failed ping")
+	}
+
+	if ok := st.probeAndHeal(context.Background()); !ok {
+		t.Fatalf("expected second probeAndHeal to succeed and complete lazy AutoMigrate")
+	}
+
+	h := st.DBHealth()
+	if !h.Online || !h.Migrated || h.ReconnectCount != 1 {
+		t.Fatalf("unexpected recovered DBHealth: %+v", h)
+	}
+	if reconnectedCount.Load() != 1 {
+		t.Fatalf("expected onReconnected called once, got %d", reconnectedCount.Load())
+	}
+
+	// Verify driver.ErrBadConn classification as well.
+	if !isRetriableDBError(driver.ErrBadConn) || !isRetriableDBError(&mysqldriver.MySQLError{Number: 1053}) {
+		t.Fatalf("expected driver.ErrBadConn and MySQL 1053 to be retriable")
+	}
+	if isRetriableDBError(errors.New("syntax error near SELECT")) {
+		t.Fatalf("syntax errors must NOT be retried")
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("unmet sqlmock expectations: %v", err)

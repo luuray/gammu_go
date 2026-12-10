@@ -63,8 +63,12 @@ mysql:
   dsn: "smsd:change_me@tcp(127.0.0.1:3306)/smsd?charset=utf8mb4&parseTime=true&loc=Local"
   max_open_conns: 10
   max_idle_conns: 5
-  connect_retries: 5
+  conn_max_lifetime: 5m       # 单连接最大存活时长，防止被服务端 wait_timeout 静默回收
+  conn_max_idle_time: 2m      # 空闲连接最大存活时长
+  connect_retries: 5          # 启动时同步探测重试次数（全部失败也不崩溃，自动转后台重连）
   connect_retry_interval: 3s
+  health_check_interval: 15s  # 后台心跳保活与断线自动重连探测间隔
+  op_retries: 3               # 单次 SQL 操作遇到坏连接/断线时的透明重试次数（自动清理坏连接池）
   # 自动幂等建表（仅在表不存在时创建，不会对已有 Gammu 表执行 ALTER）
   auto_migrate: true
   # 长短信写入 inbox 表的兼容模式：

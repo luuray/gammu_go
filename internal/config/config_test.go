@@ -61,6 +61,10 @@ telegram:
 	if cfg.MySQL.MarkInboxProcessedOnPush {
 		t.Errorf("expected mark_inbox_processed_on_push to default to false")
 	}
+	if cfg.MySQL.ConnMaxLifetime != 5*time.Minute || cfg.MySQL.ConnMaxIdleTime != 2*time.Minute ||
+		cfg.MySQL.HealthCheckInterval != 15*time.Second || cfg.MySQL.OpRetries != 3 {
+		t.Errorf("unexpected mysql reconnect/pool defaults: %+v", cfg.MySQL)
+	}
 
 	if !cfg.Telegram.IsEnabled() || !cfg.Telegram.NotifyDeviceEventsEnabled() {
 		t.Errorf("expected telegram enabled and notify_device_events to default to true")

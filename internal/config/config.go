@@ -72,8 +72,12 @@ type MySQLConfig struct {
 	DSN                      string        `yaml:"dsn"`
 	MaxOpenConns             int           `yaml:"max_open_conns"`
 	MaxIdleConns             int           `yaml:"max_idle_conns"`
+	ConnMaxLifetime          time.Duration `yaml:"conn_max_lifetime"`
+	ConnMaxIdleTime          time.Duration `yaml:"conn_max_idle_time"`
 	ConnectRetries           int           `yaml:"connect_retries"`
 	ConnectRetryInterval     time.Duration `yaml:"connect_retry_interval"`
+	HealthCheckInterval      time.Duration `yaml:"health_check_interval"`
+	OpRetries                int           `yaml:"op_retries"`
 	AutoMigrate              *bool         `yaml:"auto_migrate"`
 	InboxStorageMode         string        `yaml:"inbox_storage_mode"`
 	MarkInboxProcessedOnPush bool          `yaml:"mark_inbox_processed_on_push"`
@@ -240,11 +244,23 @@ func (c *Config) ApplyDefaults() {
 	if c.MySQL.MaxIdleConns <= 0 {
 		c.MySQL.MaxIdleConns = 5
 	}
+	if c.MySQL.ConnMaxLifetime <= 0 {
+		c.MySQL.ConnMaxLifetime = 5 * time.Minute
+	}
+	if c.MySQL.ConnMaxIdleTime <= 0 {
+		c.MySQL.ConnMaxIdleTime = 2 * time.Minute
+	}
 	if c.MySQL.ConnectRetries <= 0 {
 		c.MySQL.ConnectRetries = 5
 	}
 	if c.MySQL.ConnectRetryInterval <= 0 {
 		c.MySQL.ConnectRetryInterval = 3 * time.Second
+	}
+	if c.MySQL.HealthCheckInterval <= 0 {
+		c.MySQL.HealthCheckInterval = 15 * time.Second
+	}
+	if c.MySQL.OpRetries <= 0 {
+		c.MySQL.OpRetries = 3
 	}
 	if c.MySQL.AutoMigrate == nil {
 		c.MySQL.AutoMigrate = boolPtr(true)

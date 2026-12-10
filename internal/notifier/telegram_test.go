@@ -182,6 +182,9 @@ func (f *fakeNotifyStore) UpsertSIMAlias(context.Context, store.SIMAliasRecord) 
 func (f *fakeNotifyStore) ListSIMAliases(context.Context) ([]store.SIMAliasRecord, error) {
 	return nil, nil
 }
+func (f *fakeNotifyStore) DBHealth() store.DBHealthSnapshot {
+	return store.DBHealthSnapshot{Online: true, Migrated: true}
+}
 func (f *fakeNotifyStore) Close() error { return nil }
 
 func (f *fakeNotifyStore) FetchPendingNotifications(_ context.Context, limit int) ([]store.NotificationTask, error) {
