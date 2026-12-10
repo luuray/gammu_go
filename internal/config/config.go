@@ -18,11 +18,12 @@ const (
 
 // Config represents the complete runtime configuration for gammu-smsd-go.
 type Config struct {
-	Log      LogConfig      `yaml:"log"`
-	Service  ServiceConfig  `yaml:"service"`
-	Devices  []DeviceConfig `yaml:"devices"`
-	MySQL    MySQLConfig    `yaml:"mysql"`
-	Telegram TelegramConfig `yaml:"telegram"`
+	Log      LogConfig          `yaml:"log"`
+	Service  ServiceConfig      `yaml:"service"`
+	Devices  []DeviceConfig     `yaml:"devices"`
+	SIMs     []SIMProfileConfig `yaml:"sims"`
+	MySQL    MySQLConfig        `yaml:"mysql"`
+	Telegram TelegramConfig     `yaml:"telegram"`
 }
 
 // LogConfig configures structured logging and libgammu debug output.
@@ -178,7 +179,7 @@ func (c *Config) ApplyDefaults() {
 		d.ICCIDATCmd = strings.TrimSpace(d.ICCIDATCmd)
 		d.NumberATCmd = strings.TrimSpace(d.NumberATCmd)
 
-		if d.Label == "" {
+		if d.Label == "" && d.PhoneID != "" {
 			d.Label = d.PhoneID
 		}
 		if d.Connection == "" {
@@ -210,6 +211,26 @@ func (c *Config) ApplyDefaults() {
 		}
 		if d.DeleteAfterStore == nil {
 			d.DeleteAfterStore = boolPtr(true)
+		}
+	}
+
+	for i := range c.SIMs {
+		s := &c.SIMs[i]
+		s.ID = strings.TrimSpace(s.ID)
+		s.Alias = strings.TrimSpace(s.Alias)
+		s.Label = strings.TrimSpace(s.Label)
+		s.ICCID = strings.ToUpper(strings.TrimSpace(s.ICCID))
+		s.PhoneNumber = strings.TrimSpace(s.PhoneNumber)
+		aliases := s.AllAliases()
+		s.Aliases = aliases
+		if s.Alias == "" && len(aliases) > 0 {
+			s.Alias = aliases[0]
+		}
+		if s.ID == "" && len(aliases) > 0 {
+			s.ID = aliases[0]
+		}
+		if s.Label == "" && s.ID != "" {
+			s.Label = s.ID
 		}
 	}
 
@@ -284,21 +305,61 @@ func (c *Config) Validate() error {
 	seenPhoneIDs := make(map[string]struct{}, len(c.Devices))
 	seenPorts := make(map[string]struct{}, len(c.Devices))
 	for i, d := range c.Devices {
-		if d.PhoneID == "" {
-			return fmt.Errorf("devices[%d].phone_id is required", i)
-		}
 		if d.Port == "" {
 			return fmt.Errorf("devices[%d].port is required", i)
 		}
-		if _, dup := seenPhoneIDs[d.PhoneID]; dup {
-			return fmt.Errorf("duplicate devices phone_id %q", d.PhoneID)
+		if d.PhoneID != "" {
+			if _, dup := seenPhoneIDs[d.PhoneID]; dup {
+				return fmt.Errorf("duplicate devices phone_id %q", d.PhoneID)
+			}
+			seenPhoneIDs[d.PhoneID] = struct{}{}
 		}
-		seenPhoneIDs[d.PhoneID] = struct{}{}
 
 		if _, dup := seenPorts[d.Port]; dup {
 			return fmt.Errorf("duplicate devices port %q", d.Port)
 		}
 		seenPorts[d.Port] = struct{}{}
+	}
+
+	seenSIMIDs := make(map[string]struct{}, len(c.SIMs))
+	seenICCIDs := make(map[string]struct{}, len(c.SIMs))
+	seenSIMNumbers := make(map[string]struct{}, len(c.SIMs))
+	seenAliases := make(map[string]struct{}, len(c.SIMs))
+	for i, s := range c.SIMs {
+		canonICCID := CanonicalICCID(s.ICCID)
+		canonNum := CanonicalPhoneDigits(s.PhoneNumber)
+		if canonICCID == "" && canonNum == "" {
+			return fmt.Errorf("sims[%d] must specify at least one of iccid or phone_number", i)
+		}
+		if s.ID != "" {
+			key := strings.ToLower(s.ID)
+			if _, dup := seenSIMIDs[key]; dup {
+				return fmt.Errorf("duplicate sims id %q", s.ID)
+			}
+			seenSIMIDs[key] = struct{}{}
+		}
+		if canonICCID != "" {
+			if _, dup := seenICCIDs[canonICCID]; dup {
+				return fmt.Errorf("duplicate sims iccid %q", s.ICCID)
+			}
+			seenICCIDs[canonICCID] = struct{}{}
+		}
+		if canonNum != "" {
+			if _, dup := seenSIMNumbers[canonNum]; dup {
+				return fmt.Errorf("duplicate sims phone_number %q", s.PhoneNumber)
+			}
+			seenSIMNumbers[canonNum] = struct{}{}
+		}
+		for _, alias := range s.AllAliases() {
+			if strings.ContainsAny(alias, " \t\r\n") || strings.HasPrefix(alias, "/") {
+				return fmt.Errorf("sims[%d] invalid alias %q (must not contain whitespace or start with '/')", i, alias)
+			}
+			key := strings.ToLower(alias)
+			if _, dup := seenAliases[key]; dup {
+				return fmt.Errorf("duplicate sims alias %q", alias)
+			}
+			seenAliases[key] = struct{}{}
+		}
 	}
 
 	if strings.TrimSpace(c.MySQL.DSN) == "" {

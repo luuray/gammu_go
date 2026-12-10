@@ -173,6 +173,10 @@ func (f *fakeNotifyStore) EnqueueDeviceAlert(context.Context, store.DeviceAlertR
 func (f *fakeNotifyStore) GetQueueStats(context.Context) (store.QueueStats, error) {
 	return store.QueueStats{}, nil
 }
+func (f *fakeNotifyStore) UpsertSIMAlias(context.Context, store.SIMAliasRecord) error { return nil }
+func (f *fakeNotifyStore) ListSIMAliases(context.Context) ([]store.SIMAliasRecord, error) {
+	return nil, nil
+}
 func (f *fakeNotifyStore) Close() error { return nil }
 
 func (f *fakeNotifyStore) FetchPendingNotifications(_ context.Context, limit int) ([]store.NotificationTask, error) {

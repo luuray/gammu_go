@@ -37,6 +37,8 @@ type IncomingSMSRecord struct {
 	PhoneID       string
 	DeviceLabel   string
 	DevicePort    string
+	SIMICCID      string
+	SIMNumber     string
 	IMEI          string
 	SenderNumber  string
 	SMSCNumber    string
@@ -78,12 +80,23 @@ type NotificationTask struct {
 	PhoneID       string
 	DeviceLabel   string
 	DevicePort    string
+	SIMICCID      string
+	SIMNumber     string
 	SenderNumber  string
 	SMSCNumber    string
 	ReceivingTime time.Time
 	Content       string
 	PartInfo      string
 	RetryCount    int
+}
+
+// SIMAliasRecord persists a user-defined shortcut alias bound to a physical SIM card key.
+type SIMAliasRecord struct {
+	SIMKey      string
+	Alias       string
+	Label       string
+	ICCID       string
+	PhoneNumber string
 }
 
 // SentSMSRecord represents an outbound SMS archive entry for Gammu's `sentitems` table.
@@ -121,6 +134,8 @@ type Store interface {
 	MarkNotificationSent(ctx context.Context, queueID, inboxID int64) error
 	MarkNotificationRetry(ctx context.Context, queueID int64, nextRetryAt time.Time, lastErr string, markFailed bool) error
 	GetQueueStats(ctx context.Context) (QueueStats, error)
+	UpsertSIMAlias(ctx context.Context, rec SIMAliasRecord) error
+	ListSIMAliases(ctx context.Context) ([]SIMAliasRecord, error)
 	Close() error
 }
 
@@ -279,13 +294,15 @@ func (s *MySQLStore) SaveIncomingSMS(ctx context.Context, rec IncomingSMSRecord)
 		if partInfo == "" {
 			partInfo = "1/1"
 		}
-		const insertQueueSQL = `INSERT INTO telegram_notify_queue (event_type, inbox_id, phone_id, device_label, device_port, sender_number, smsc_number, receiving_time, content, part_info, status, retry_count, next_retry_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, NOW())`
+		const insertQueueSQL = `INSERT INTO telegram_notify_queue (event_type, inbox_id, phone_id, device_label, device_port, sim_iccid, sim_number, sender_number, smsc_number, receiving_time, content, part_info, status, retry_count, next_retry_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, NOW())`
 		qRes, err := tx.ExecContext(ctx, insertQueueSQL,
 			EventTypeSMS,
 			primaryInboxID,
 			truncateStr(rec.PhoneID, 64),
 			truncateStr(rec.DeviceLabel, 128),
 			truncateStr(rec.DevicePort, 128),
+			truncateStr(rec.SIMICCID, 32),
+			truncateStr(rec.SIMNumber, 32),
 			truncateStr(rec.SenderNumber, 32),
 			truncateStr(rec.SMSCNumber, 32),
 			recvTime,
@@ -400,7 +417,7 @@ func (s *MySQLStore) FetchPendingNotifications(ctx context.Context, limit int) (
 		limit = 20
 	}
 	const querySQL = `
-SELECT id, event_type, inbox_id, phone_id, device_label, device_port, sender_number, smsc_number, receiving_time, content, part_info, retry_count
+SELECT id, event_type, inbox_id, phone_id, device_label, device_port, sim_iccid, sim_number, sender_number, smsc_number, receiving_time, content, part_info, retry_count
 FROM telegram_notify_queue
 WHERE status = 'pending' AND next_retry_at <= NOW()
 ORDER BY id ASC
@@ -422,6 +439,8 @@ LIMIT ?`
 			&t.PhoneID,
 			&t.DeviceLabel,
 			&t.DevicePort,
+			&t.SIMICCID,
+			&t.SIMNumber,
 			&t.SenderNumber,
 			&t.SMSCNumber,
 			&t.ReceivingTime,
@@ -570,4 +589,66 @@ func (s *MySQLStore) GetQueueStats(ctx context.Context) (QueueStats, error) {
 		return QueueStats{}, fmt.Errorf("iterate queue stats: %w", err)
 	}
 	return stats, nil
+}
+
+// UpsertSIMAlias stores or updates a runtime alias bound to a physical SIM card key.
+// Any prior binding using the same alias (case-insensitively) on another SIM is replaced atomically.
+func (s *MySQLStore) UpsertSIMAlias(ctx context.Context, rec SIMAliasRecord) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin sim alias tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM telegram_sim_aliases WHERE LOWER(alias) = LOWER(?) AND sim_key <> ?`, rec.Alias, rec.SIMKey); err != nil {
+		return fmt.Errorf("clear conflicting sim alias: %w", err)
+	}
+
+	const upsertSQL = `
+INSERT INTO telegram_sim_aliases (sim_key, alias, label, iccid, phone_number)
+VALUES (?, ?, ?, ?, ?)
+ON DUPLICATE KEY UPDATE
+	alias = VALUES(alias),
+	label = VALUES(label),
+	iccid = VALUES(iccid),
+	phone_number = VALUES(phone_number)`
+
+	if _, err := tx.ExecContext(ctx, upsertSQL,
+		truncateStr(rec.SIMKey, 64),
+		truncateStr(rec.Alias, 64),
+		truncateStr(rec.Label, 128),
+		truncateStr(rec.ICCID, 32),
+		truncateStr(rec.PhoneNumber, 32),
+	); err != nil {
+		return fmt.Errorf("upsert sim alias: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit sim alias tx: %w", err)
+	}
+	return nil
+}
+
+// ListSIMAliases loads all runtime SIM aliases persisted in MySQL.
+func (s *MySQLStore) ListSIMAliases(ctx context.Context) ([]SIMAliasRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT sim_key, alias, label, iccid, phone_number FROM telegram_sim_aliases ORDER BY sim_key ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("list sim aliases: %w", err)
+	}
+	defer rows.Close()
+
+	var out []SIMAliasRecord
+	for rows.Next() {
+		var r SIMAliasRecord
+		if err := rows.Scan(&r.SIMKey, &r.Alias, &r.Label, &r.ICCID, &r.PhoneNumber); err != nil {
+			return nil, fmt.Errorf("scan sim alias: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate sim aliases: %w", err)
+	}
+	return out, nil
 }

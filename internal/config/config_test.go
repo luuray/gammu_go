@@ -175,3 +175,59 @@ func TestLoadExampleConfigFile(t *testing.T) {
 		t.Fatalf("expected example config to demonstrate multi-TTY setup, got %d devices", len(cfg.Devices))
 	}
 }
+
+func TestParseDecoupledPortPoolAndSIMAliases(t *testing.T) {
+	raw := `
+devices:
+  - port: "/dev/ttyUSB0"
+  - port: "/dev/ttyUSB2"
+sims:
+  - iccid: "8986001111222233334F"
+    phone_number: "+8613800138000"
+    alias: "yd1"
+    aliases: ["yd1", "main"]
+    label: "移动主卡"
+  - id: "cucc_sub"
+    phone_number: "18600186000"
+    alias: "lt1"
+    label: "联通副卡"
+mysql:
+  dsn: "smsd:secret@tcp(127.0.0.1:3306)/smsd?charset=utf8mb4&parseTime=true&loc=Local"
+telegram:
+  enabled: false
+`
+	cfg, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("Parse decoupled ports+sims failed: %v", err)
+	}
+	if cfg.Devices[0].SlotID() != "ttyUSB0" || cfg.Devices[1].SlotID() != "ttyUSB2" {
+		t.Fatalf("unexpected SlotIDs: %q, %q", cfg.Devices[0].SlotID(), cfg.Devices[1].SlotID())
+	}
+	if cfg.SIMs[0].ID != "yd1" || len(cfg.SIMs[0].AllAliases()) != 2 {
+		t.Fatalf("unexpected SIM[0] defaults: %+v", cfg.SIMs[0])
+	}
+	if CanonicalICCID("8986001111222233334F") != CanonicalICCID("8986001111222233334") {
+		t.Errorf("expected 19/20 trailing-F ICCID canonicalization to match")
+	}
+	if CanonicalPhoneDigits("+8613800138000") != CanonicalPhoneDigits("13800138000") {
+		t.Errorf("expected +86 and 11-digit phone canonicalization to match")
+	}
+
+	// Duplicate alias across SIMs must fail validation.
+	dupAlias := `
+devices:
+  - port: "/dev/ttyUSB0"
+sims:
+  - id: "card1"
+    iccid: "89860011112222333344"
+    alias: "simA"
+  - id: "card2"
+    phone_number: "13900139000"
+    alias: "SIMA"
+mysql: { dsn: "u:p@tcp(127.0.0.1:3306)/db" }
+telegram: { enabled: false }
+`
+	if _, err := Parse([]byte(dupAlias)); err == nil || !strings.Contains(err.Error(), "duplicate sims alias") {
+		t.Fatalf("expected duplicate sims alias error, got %v", err)
+	}
+}

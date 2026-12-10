@@ -80,6 +80,8 @@ var migrationStatements = []string{
 		phone_id varchar(64) NOT NULL DEFAULT '',
 		device_label varchar(128) NOT NULL DEFAULT '',
 		device_port varchar(128) NOT NULL DEFAULT '',
+		sim_iccid varchar(32) NOT NULL DEFAULT '',
+		sim_number varchar(32) NOT NULL DEFAULT '',
 		sender_number varchar(32) NOT NULL DEFAULT '',
 		smsc_number varchar(32) NOT NULL DEFAULT '',
 		receiving_time datetime NOT NULL,
@@ -95,15 +97,50 @@ var migrationStatements = []string{
 		KEY idx_status_next_retry (status, next_retry_at),
 		KEY idx_inbox_id (inbox_id)
 	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+
+	`CREATE TABLE IF NOT EXISTS telegram_sim_aliases (
+		sim_key varchar(64) NOT NULL,
+		alias varchar(64) NOT NULL,
+		label varchar(128) NOT NULL DEFAULT '',
+		iccid varchar(32) NOT NULL DEFAULT '',
+		phone_number varchar(32) NOT NULL DEFAULT '',
+		updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+		PRIMARY KEY (sim_key),
+		UNIQUE KEY uk_alias (alias)
+	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 }
 
-// AutoMigrate idempotently ensures Gammu-compatible tables and telegram_notify_queue exist.
-// It never alters existing Gammu tables so existing gammu-smsd installations remain untouched.
+// AutoMigrate idempotently ensures Gammu-compatible tables, telegram_notify_queue, and
+// telegram_sim_aliases exist. It never alters Gammu's native tables (`gammu`, `inbox`, `phones`, `sentitems`).
 func AutoMigrate(ctx context.Context, db *sql.DB) error {
 	for i, stmt := range migrationStatements {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("auto-migrate statement %d failed: %w", i+1, err)
 		}
+	}
+	if err := ensureSidecarColumn(ctx, db, "telegram_notify_queue", "sim_iccid", "VARCHAR(32) NOT NULL DEFAULT '' AFTER device_port"); err != nil {
+		return err
+	}
+	if err := ensureSidecarColumn(ctx, db, "telegram_notify_queue", "sim_number", "VARCHAR(32) NOT NULL DEFAULT '' AFTER sim_iccid"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func ensureSidecarColumn(ctx context.Context, db *sql.DB, tableName, columnName, columnDef string) error {
+	var cnt int
+	err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
+		tableName, columnName,
+	).Scan(&cnt)
+	if err != nil {
+		return fmt.Errorf("check column %s.%s: %w", tableName, columnName, err)
+	}
+	if cnt > 0 {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE `%s` ADD COLUMN `%s` %s", tableName, columnName, columnDef)); err != nil {
+		return fmt.Errorf("add column %s.%s: %w", tableName, columnName, err)
 	}
 	return nil
 }

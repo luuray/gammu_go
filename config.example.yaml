@@ -10,12 +10,11 @@ service:
   # 超时或首次连接失败的 TTY 会汇总告警，并在后台持续按退避策略自动重连。
   startup_check_timeout: 8s
 
-# 支持配置一个或多个 TTY 串口设备，每个设备独立协程监听、互不影响
+# 物理 TTY 串口池：支持配置一个或多个串口，每个端口独立协程监听、互不影响。
+# 当重启或 USB 重枚举导致 ttyUSB0 / ttyUSB2 顺序互换时，服务会自动通过 AT 指令识别每口插着的 SIM 卡，
+# 按下方 sims 映射表（或自动按 手机号 -> ICCID）动态绑定身份，不依赖固定端口顺序。
 devices:
-  - phone_id: "sim1_cmcc"  # 写入 Gammu inbox.RecipientID 及 phones.ID
-    label: "移动主卡"        # 推送到 Telegram 时展示的设备备注
-    # 强烈建议使用 /dev/serial/by-id/... 或 udev 自定义软链，防止重启/拔插后 ttyUSB 编号漂移
-    port: "/dev/ttyUSB0"
+  - port: "/dev/ttyUSB0"   # 也可使用 /dev/serial/by-id/...（可选填 phone_id/label 作为无卡或离线时的槽位兜底名）
     connection: "at115200" # libgammu 连接类型: at | at115200 | at19200 等
     model: ""              # 通常留空由 libgammu 自动检测（或填 "at"）
     # 可选：自定义连接成功后查询 SIM 序列号(ICCID) / 本机手机号的 AT 指令；留空自动依次探测常见指令
@@ -30,9 +29,7 @@ devices:
     send_timeout: 30s      # 单条 PDU 通过串口发送时的最大等待超时
     delete_after_store: true # MySQL 入库事务提交成功后立即删除 SIM 卡内短信防满卡
 
-  - phone_id: "sim2_cucc"
-    label: "联通副卡"
-    port: "/dev/ttyUSB2"
+  - port: "/dev/ttyUSB2"
     connection: "at115200"
     poll_interval: 3s
     heartbeat_interval: 30s
@@ -40,7 +37,26 @@ devices:
     max_reconnect_backoff: 60s
     max_consecutive_errors: 3
     multipart_timeout: 30s
+    send_timeout: 30s
     delete_after_store: true
+
+# 可选：SIM 卡逻辑档案与快捷发信别名映射（按 iccid 或 phone_number 匹配，两者至少填其一）
+# - 无论该 SIM 卡漂移到哪个 /dev/ttyUSB*，都会稳定使用 id 写入 Gammu inbox.RecipientID / sentitems.SenderID
+# - 可在 Telegram 中直接使用 /send <alias> <收件人> <内容> 发送短信，也支持运行时 /alias 命令动态绑定
+# - 未在此配置的新 SIM 卡依然即插即用（自动使用 AT 读出的 手机号 -> ICCID 标识）
+sims:
+  - id: "cmcc_main"
+    alias: "yd1"                    # 快捷别名：/send yd1 10086 CXLL
+    aliases: ["yd1", "main"]        # 可配置多个别名
+    label: "移动主卡"
+    iccid: "89860011112222333344"   # 自动忽略大小写与第 20 位 F 填充差异
+    phone_number: "+8613800138000"  # 若 SIM 卡芯片未写入本机号(AT+CNUM为空)，自动补充此号码
+
+  - id: "cucc_sub"
+    alias: "lt1"
+    label: "联通副卡"
+    iccid: "89860155556666777788"
+    phone_number: "+8618600186000"
 
 mysql:
   # 兼容原版 gammu-smsd MySQL 数据库（gammu / inbox / phones 表）

@@ -76,6 +76,8 @@ CREATE TABLE IF NOT EXISTS `telegram_notify_queue` (
   `phone_id` varchar(64) NOT NULL DEFAULT '',
   `device_label` varchar(128) NOT NULL DEFAULT '',
   `device_port` varchar(128) NOT NULL DEFAULT '',
+  `sim_iccid` varchar(32) NOT NULL DEFAULT '',
+  `sim_number` varchar(32) NOT NULL DEFAULT '',
   `sender_number` varchar(32) NOT NULL DEFAULT '',
   `smsc_number` varchar(32) NOT NULL DEFAULT '',
   `receiving_time` datetime NOT NULL,
@@ -90,4 +92,16 @@ CREATE TABLE IF NOT EXISTS `telegram_notify_queue` (
   PRIMARY KEY (`id`),
   KEY `idx_status_next_retry` (`status`, `next_retry_at`),
   KEY `idx_inbox_id` (`inbox_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Sidecar table persisting runtime SIM card aliases bound via Telegram /alias command.
+CREATE TABLE IF NOT EXISTS `telegram_sim_aliases` (
+  `sim_key` varchar(64) NOT NULL COMMENT 'iccid:<canonical> or num:<canonical>',
+  `alias` varchar(64) NOT NULL,
+  `label` varchar(128) NOT NULL DEFAULT '',
+  `iccid` varchar(32) NOT NULL DEFAULT '',
+  `phone_number` varchar(32) NOT NULL DEFAULT '',
+  `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`sim_key`),
+  UNIQUE KEY `uk_alias` (`alias`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

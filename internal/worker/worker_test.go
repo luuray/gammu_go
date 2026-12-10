@@ -20,6 +20,7 @@ type memStore struct {
 	savedSMS     []store.IncomingSMSRecord
 	sentSMS      []store.SentSMSRecord
 	alerts       []store.DeviceAlertRecord
+	simAliases   map[string]store.SIMAliasRecord
 	onlineCalls  map[string]int
 	offlineCalls map[string]int
 	failNextSave atomic.Bool
@@ -27,9 +28,32 @@ type memStore struct {
 
 func newMemStore() *memStore {
 	return &memStore{
+		simAliases:   make(map[string]store.SIMAliasRecord),
 		onlineCalls:  make(map[string]int),
 		offlineCalls: make(map[string]int),
 	}
+}
+
+func (m *memStore) UpsertSIMAlias(_ context.Context, rec store.SIMAliasRecord) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, existing := range m.simAliases {
+		if strings.EqualFold(existing.Alias, rec.Alias) && k != rec.SIMKey {
+			delete(m.simAliases, k)
+		}
+	}
+	m.simAliases[rec.SIMKey] = rec
+	return nil
+}
+
+func (m *memStore) ListSIMAliases(_ context.Context) ([]store.SIMAliasRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]store.SIMAliasRecord, 0, len(m.simAliases))
+	for _, r := range m.simAliases {
+		out = append(out, r)
+	}
+	return out, nil
 }
 
 func (m *memStore) SaveIncomingSMS(_ context.Context, rec store.IncomingSMSRecord) (int64, int64, error) {

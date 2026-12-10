@@ -66,6 +66,8 @@ func TestSaveIncomingSMSMergedTransaction(t *testing.T) {
 			"sim1",
 			"移动主卡",
 			"/dev/ttyUSB0",
+			"89860011112222333344",
+			"+8613800138000",
 			"10086",
 			"+8613800100500",
 			recvTime,
@@ -79,6 +81,8 @@ func TestSaveIncomingSMSMergedTransaction(t *testing.T) {
 		PhoneID:       "sim1",
 		DeviceLabel:   "移动主卡",
 		DevicePort:    "/dev/ttyUSB0",
+		SIMICCID:      "89860011112222333344",
+		SIMNumber:     "+8613800138000",
 		IMEI:          "861234567890123",
 		SenderNumber:  "10086",
 		SMSCNumber:    "+8613800100500",
@@ -121,7 +125,7 @@ func TestSaveIncomingSMSRawPartsMode(t *testing.T) {
 		WithArgs("tty:sim2").
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(`INSERT INTO telegram_notify_queue`).
-		WithArgs(EventTypeSMS, int64(70), "sim2", "联通副卡", "/dev/ttyUSB2", "10010", "+86130", recvTime, "Part1Part2", "2/2").
+		WithArgs(EventTypeSMS, int64(70), "sim2", "联通副卡", "/dev/ttyUSB2", "", "", "10010", "+86130", recvTime, "Part1Part2", "2/2").
 		WillReturnResult(sqlmock.NewResult(201, 1))
 	mock.ExpectCommit()
 
@@ -281,6 +285,34 @@ func TestRecordSentSMSAndQueueStats(t *testing.T) {
 	}
 	if stats.Pending != 3 || stats.Sent != 120 || stats.Failed != 1 {
 		t.Fatalf("unexpected queue stats: %+v", stats)
+	}
+
+	mock.ExpectBegin()
+	mock.ExpectExec(`DELETE FROM telegram_sim_aliases WHERE LOWER\(alias\) = LOWER\(\?\) AND sim_key <> \?`).
+		WithArgs("yd1", "iccid:89860011112222333344").
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(`INSERT INTO telegram_sim_aliases`).
+		WithArgs("iccid:89860011112222333344", "yd1", "移动主卡", "89860011112222333344", "+8613800138000").
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+
+	if err := st.UpsertSIMAlias(context.Background(), SIMAliasRecord{
+		SIMKey:      "iccid:89860011112222333344",
+		Alias:       "yd1",
+		Label:       "移动主卡",
+		ICCID:       "89860011112222333344",
+		PhoneNumber: "+8613800138000",
+	}); err != nil {
+		t.Fatalf("UpsertSIMAlias: %v", err)
+	}
+
+	mock.ExpectQuery(`SELECT sim_key, alias, label, iccid, phone_number FROM telegram_sim_aliases`).
+		WillReturnRows(sqlmock.NewRows([]string{"sim_key", "alias", "label", "iccid", "phone_number"}).
+			AddRow("iccid:89860011112222333344", "yd1", "移动主卡", "89860011112222333344", "+8613800138000"))
+
+	aliases, err := st.ListSIMAliases(context.Background())
+	if err != nil || len(aliases) != 1 || aliases[0].Alias != "yd1" {
+		t.Fatalf("ListSIMAliases got %+v err=%v", aliases, err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("unmet sqlmock expectations: %v", err)
