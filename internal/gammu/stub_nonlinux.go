@@ -14,6 +14,11 @@ func NewFactory() ModemFactory {
 	return &stubFactory{}
 }
 
+// ProbeATPort is only available on Linux CGo builds.
+func ProbeATPort(port, _, _, _ string) (ATPortProbeInfo, error) {
+	return ATPortProbeInfo{}, fmt.Errorf("AT serial port probing is only available on linux with CGO_ENABLED=1 (port=%s)", port)
+}
+
 func (s *stubFactory) Open(opts OpenOptions) (Modem, error) {
 	return nil, &ModemError{
 		Op:       "open",

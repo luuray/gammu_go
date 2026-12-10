@@ -193,3 +193,55 @@ type failingATExecutor struct{}
 func (f *failingATExecutor) ExecAT(string, time.Duration) (string, error) {
 	return "", errors.New("serial timeout")
 }
+
+func TestProbeATModemFullAndNoSIM(t *testing.T) {
+	exec := &fakeATExecutor{
+		responses: map[string]string{
+			"AT":       "AT\r\nOK\r\n",
+			"AT+CGMI":  "AT+CGMI\r\nQuectel\r\n\r\nOK\r\n",
+			"AT+CGMM":  "+CGMM: EC20F\r\nOK\r\n",
+			"AT+CGSN":  "AT+CGSN\r\n861234567890123\r\n\r\nOK\r\n",
+			"AT+CPIN?": "+CPIN: READY\r\nOK\r\n",
+			"AT+QCCID": "+QCCID: 898600D21120F0123456\r\nOK\r\n",
+			"AT+CNUM":  "+CNUM: \"\",\"+8613800138000\",145\r\nOK\r\n",
+		},
+	}
+
+	got := ProbeATModem(exec, "", "")
+	if !got.ATResponsive {
+		t.Fatalf("expected ATResponsive=true")
+	}
+	if got.Manufacturer != "Quectel" || got.Model != "EC20F" {
+		t.Errorf("unexpected manufacturer/model: %+v", got)
+	}
+	if got.IMEI != "861234567890123" {
+		t.Errorf("unexpected IMEI: %q", got.IMEI)
+	}
+	if got.SIMState != "READY" {
+		t.Errorf("unexpected SIMState: %q", got.SIMState)
+	}
+	if got.ICCID != "898600D21120F0123456" || got.PhoneNumber != "+8613800138000" {
+		t.Errorf("unexpected SIM identity: %+v", got)
+	}
+
+	noSIM := &fakeATExecutor{
+		responses: map[string]string{
+			"AT":       "OK\r\n",
+			"AT+CGMM":  "SIM7600CE\r\nOK\r\n",
+			"AT+GSN":   "869999000011112\r\nOK\r\n",
+			"AT+CPIN?": "+CME ERROR: 10\r\n",
+		},
+	}
+	gotNoSIM := ProbeATModem(noSIM, "", "")
+	if !gotNoSIM.ATResponsive || gotNoSIM.IMEI != "869999000011112" || gotNoSIM.SIMState != "NOT_INSERTED" {
+		t.Fatalf("unexpected no-SIM probe info: %+v", gotNoSIM)
+	}
+	if gotNoSIM.ICCID != "" {
+		t.Errorf("expected empty ICCID when SIM is not inserted, got %q", gotNoSIM.ICCID)
+	}
+
+	dead := ProbeATModem(&failingATExecutor{}, "", "")
+	if dead.ATResponsive {
+		t.Fatalf("expected ATResponsive=false for unresponsive port")
+	}
+}

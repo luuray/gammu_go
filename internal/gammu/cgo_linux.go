@@ -10,8 +10,10 @@ package gammu
 import "C"
 
 import (
+	"errors"
 	"fmt"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 )
@@ -53,6 +55,32 @@ func (e *cgoSerialATExecutor) ExecAT(cmd string, timeout time.Duration) (string,
 		return "", fmt.Errorf("serial AT exec %q failed", cmd)
 	}
 	return C.GoStringN(&buf[0], n), nil
+}
+
+// ProbeATPort opens a Linux TTY device briefly via POSIX termios, probes AT responsiveness,
+// modem model/IMEI, SIM state, ICCID, and MSISDN, and closes the file descriptor immediately.
+func ProbeATPort(port, connection, iccidATCmd, numberATCmd string) (ATPortProbeInfo, error) {
+	baud := ParseBaudFromConnection(connection)
+	if baud <= 0 {
+		baud = 115200
+	}
+
+	cDevice := C.CString(port)
+	defer C.free(unsafe.Pointer(cDevice))
+
+	fd, errno := C.gammu_go_serial_open(cDevice, C.int(baud))
+	if fd < 0 {
+		if errors.Is(errno, syscall.EACCES) || errors.Is(errno, syscall.EPERM) {
+			return ATPortProbeInfo{}, fmt.Errorf("打开串口 %s 权限不足（请使用 sudo 或将当前用户加入 dialout 组）: %w", port, errno)
+		}
+		if errno != nil && errno != syscall.Errno(0) {
+			return ATPortProbeInfo{}, fmt.Errorf("打开串口 %s 失败: %w", port, errno)
+		}
+		return ATPortProbeInfo{}, fmt.Errorf("打开串口 %s 失败", port)
+	}
+	defer C.gammu_go_serial_close(fd)
+
+	return ProbeATModem(&cgoSerialATExecutor{fd: fd}, iccidATCmd, numberATCmd), nil
 }
 
 // Open probes SIM ICCID/PhoneNumber via AT commands (when using an AT connection),

@@ -18,6 +18,18 @@ type SIMIdentity struct {
 	PhoneNumber string
 }
 
+// ATPortProbeInfo holds hardware, SIM presence, ICCID, and MSISDN metadata gathered
+// from a fast standalone AT probe (used by the interactive config wizard and `scan` CLI).
+type ATPortProbeInfo struct {
+	ATResponsive bool   `json:"at_responsive"`
+	Manufacturer string `json:"manufacturer,omitempty"`
+	Model        string `json:"model,omitempty"`
+	IMEI         string `json:"imei,omitempty"`
+	SIMState     string `json:"sim_state,omitempty"`
+	ICCID        string `json:"iccid,omitempty"`
+	PhoneNumber  string `json:"phone_number,omitempty"`
+}
+
 var defaultICCIDCommands = []string{
 	"AT+ICCID",
 	"AT+QCCID",
@@ -73,6 +85,61 @@ func ProbeSIMIdentity(exec ATExecutor, customICCIDCmd, customNumberCmd string) S
 		return SIMIdentity{}
 	}
 
+	return probeSIMIdentityAfterHandshake(exec, customICCIDCmd, customNumberCmd)
+}
+
+// ProbeATModem performs a fast standalone AT handshake and queries modem manufacturer,
+// model, IMEI, SIM CPIN state, SIM ICCID, and subscriber phone number (MSISDN).
+// Non-AT ports (e.g. diagnostic or NMEA GPS interfaces) return ATResponsive=false quickly.
+func ProbeATModem(exec ATExecutor, customICCIDCmd, customNumberCmd string) ATPortProbeInfo {
+	if exec == nil {
+		return ATPortProbeInfo{}
+	}
+
+	ready := false
+	for i := 0; i < 2; i++ {
+		resp, err := exec.ExecAT("AT", 450*time.Millisecond)
+		if err == nil && responseHasOK(resp) {
+			ready = true
+			break
+		}
+	}
+	if !ready {
+		return ATPortProbeInfo{}
+	}
+
+	info := ATPortProbeInfo{ATResponsive: true}
+
+	if resp, err := exec.ExecAT("AT+CGMI", 500*time.Millisecond); err == nil {
+		info.Manufacturer = ParseModelTextResponse(resp)
+	}
+	if resp, err := exec.ExecAT("AT+CGMM", 500*time.Millisecond); err == nil {
+		info.Model = ParseModelTextResponse(resp)
+	}
+	for _, cmd := range []string{"AT+CGSN", "AT+GSN"} {
+		if resp, err := exec.ExecAT(cmd, 500*time.Millisecond); err == nil {
+			if imei := ParseIMEIResponse(resp); imei != "" {
+				info.IMEI = imei
+				break
+			}
+		}
+	}
+	if resp, err := exec.ExecAT("AT+CPIN?", 600*time.Millisecond); err == nil {
+		info.SIMState = ParseCPINResponse(resp)
+	}
+
+	// Probe ICCID & MSISDN even when CPIN state is unknown (some modules return ICCID early),
+	// skipping only if modem explicitly reported SIM not inserted.
+	if info.SIMState != "NOT_INSERTED" {
+		ident := probeSIMIdentityAfterHandshake(exec, customICCIDCmd, customNumberCmd)
+		info.ICCID = ident.ICCID
+		info.PhoneNumber = ident.PhoneNumber
+	}
+
+	return info
+}
+
+func probeSIMIdentityAfterHandshake(exec ATExecutor, customICCIDCmd, customNumberCmd string) SIMIdentity {
 	var ident SIMIdentity
 
 	// 1. Query SIM ICCID (serial number).
@@ -123,6 +190,101 @@ func ProbeSIMIdentity(exec ATExecutor, customICCIDCmd, customNumberCmd string) S
 	}
 
 	return ident
+}
+
+// ParseIMEIResponse extracts a 14-17 digit IMEI from AT+CGSN / AT+GSN responses.
+func ParseIMEIResponse(resp string) string {
+	for _, rawLine := range strings.Split(resp, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || line == "OK" || line == "ERROR" {
+			continue
+		}
+		upper := strings.ToUpper(line)
+		if strings.HasPrefix(upper, "AT") || strings.HasPrefix(upper, "+CME ERROR") || strings.HasPrefix(upper, "+CMS ERROR") {
+			continue
+		}
+		if idx := strings.IndexByte(line, ':'); idx >= 0 {
+			prefix := strings.ToUpper(strings.TrimSpace(line[:idx]))
+			if prefix != "+CGSN" && prefix != "+GSN" && prefix != "IMEI" {
+				continue
+			}
+			line = strings.TrimSpace(line[idx+1:])
+		}
+		cleaned := strings.Trim(strings.TrimSpace(line), `"`)
+		if len(cleaned) >= 14 && len(cleaned) <= 17 && isDecimalDigits(cleaned) {
+			return cleaned
+		}
+	}
+	return ""
+}
+
+// ParseCPINResponse extracts SIM readiness state from AT+CPIN? responses.
+func ParseCPINResponse(resp string) string {
+	for _, rawLine := range strings.Split(resp, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || line == "OK" {
+			continue
+		}
+		upper := strings.ToUpper(line)
+		if strings.HasPrefix(upper, "+CPIN:") {
+			val := strings.TrimSpace(line[len("+CPIN:"):])
+			return strings.Trim(val, `"`)
+		}
+		if strings.HasPrefix(upper, "+CME ERROR:") {
+			detail := strings.ToUpper(strings.TrimSpace(line[len("+CME ERROR:"):]))
+			if detail == "10" || strings.Contains(detail, "NOT INSERTED") {
+				return "NOT_INSERTED"
+			}
+			if detail == "11" || strings.Contains(detail, "SIM PIN") {
+				return "SIM PIN"
+			}
+			if detail == "12" || strings.Contains(detail, "SIM PUK") {
+				return "SIM PUK"
+			}
+			return "ERROR:" + strings.TrimSpace(line[len("+CME ERROR:"):])
+		}
+	}
+	return ""
+}
+
+// ParseModelTextResponse extracts the first clean text line from AT+CGMI / AT+CGMM responses.
+func ParseModelTextResponse(resp string) string {
+	for _, rawLine := range strings.Split(resp, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || line == "OK" || line == "ERROR" {
+			continue
+		}
+		upper := strings.ToUpper(line)
+		if strings.HasPrefix(upper, "AT") || strings.HasPrefix(upper, "+CME ERROR") || strings.HasPrefix(upper, "+CMS ERROR") {
+			continue
+		}
+		if idx := strings.IndexByte(line, ':'); idx >= 0 {
+			prefix := strings.ToUpper(strings.TrimSpace(line[:idx]))
+			if prefix == "+CGMI" || prefix == "+CGMM" || prefix == "+GMI" || prefix == "+GMM" {
+				line = strings.TrimSpace(line[idx+1:])
+			} else {
+				// Skip unrelated URC lines such as +CREG:, ^BOOT:
+				continue
+			}
+		}
+		cleaned := strings.Trim(strings.TrimSpace(line), `"`)
+		if cleaned != "" {
+			return cleaned
+		}
+	}
+	return ""
+}
+
+func isDecimalDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func responseHasOK(resp string) bool {

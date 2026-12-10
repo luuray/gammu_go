@@ -163,8 +163,25 @@ type MessageUser struct {
 
 // MessageChat identifies the Telegram chat (private/group/supergroup).
 type MessageChat struct {
-	ID   int64  `json:"id"`
-	Type string `json:"type"`
+	ID        int64  `json:"id"`
+	Type      string `json:"type"`
+	Title     string `json:"title,omitempty"`
+	Username  string `json:"username,omitempty"`
+	FirstName string `json:"first_name,omitempty"`
+}
+
+// BotIdentity describes the authenticated Telegram bot returned by getMe.
+type BotIdentity struct {
+	ID        int64  `json:"id"`
+	Username  string `json:"username"`
+	FirstName string `json:"first_name"`
+}
+
+type getMeResp struct {
+	OK          bool        `json:"ok"`
+	ErrorCode   int         `json:"error_code"`
+	Description string      `json:"description"`
+	Result      BotIdentity `json:"result"`
 }
 
 type setMyCommandsReq struct {
@@ -182,6 +199,114 @@ type getUpdatesResp struct {
 	ErrorCode   int      `json:"error_code"`
 	Description string   `json:"description"`
 	Result      []Update `json:"result"`
+}
+
+// GetMe verifies the Bot token and returns the authenticated Bot identity.
+func (c *TelegramClient) GetMe(ctx context.Context) (BotIdentity, error) {
+	endpoint := fmt.Sprintf("%s/bot%s/getMe", c.apiBaseURL, c.botToken)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return BotIdentity{}, fmt.Errorf("create getMe request: %w", err)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return BotIdentity{}, fmt.Errorf("call getMe: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return BotIdentity{}, fmt.Errorf("read getMe response: %w", err)
+	}
+
+	var apiResp getMeResp
+	if err := json.Unmarshal(respBody, &apiResp); err != nil {
+		return BotIdentity{}, fmt.Errorf("decode getMe response (status=%d): %w", resp.StatusCode, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !apiResp.OK {
+		desc := apiResp.Description
+		if desc == "" {
+			desc = strings.TrimSpace(string(respBody))
+		}
+		return BotIdentity{}, fmt.Errorf("telegram getMe error (status=%d, code=%d): %s", resp.StatusCode, apiResp.ErrorCode, desc)
+	}
+	return apiResp.Result, nil
+}
+
+// GetRecentChats performs a short non-blocking getUpdates call (timeout=0) to discover
+// recent private/group chats that have interacted with this Bot (used by config wizard).
+func (c *TelegramClient) GetRecentChats(ctx context.Context) ([]MessageChat, error) {
+	bodyBytes, err := json.Marshal(getUpdatesReq{
+		Offset:         -20,
+		Timeout:        0,
+		AllowedUpdates: []string{"message", "channel_post", "my_chat_member"},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("marshal getUpdates payload: %w", err)
+	}
+
+	endpoint := fmt.Sprintf("%s/bot%s/getUpdates", c.apiBaseURL, c.botToken)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, fmt.Errorf("create getUpdates request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("call getUpdates: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+	if err != nil {
+		return nil, fmt.Errorf("read getUpdates response: %w", err)
+	}
+
+	type rawRecentUpdate struct {
+		Message      *IncomingMessage `json:"message,omitempty"`
+		ChannelPost  *IncomingMessage `json:"channel_post,omitempty"`
+		MyChatMember *struct {
+			Chat MessageChat `json:"chat"`
+		} `json:"my_chat_member,omitempty"`
+	}
+	var apiResp struct {
+		OK          bool              `json:"ok"`
+		ErrorCode   int               `json:"error_code"`
+		Description string            `json:"description"`
+		Result      []rawRecentUpdate `json:"result"`
+	}
+	if err := json.Unmarshal(respBody, &apiResp); err != nil {
+		return nil, fmt.Errorf("decode getUpdates response (status=%d): %w", resp.StatusCode, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !apiResp.OK {
+		return nil, fmt.Errorf("telegram getUpdates error (status=%d, code=%d): %s", resp.StatusCode, apiResp.ErrorCode, apiResp.Description)
+	}
+
+	seen := make(map[int64]struct{})
+	var chats []MessageChat
+	addChat := func(ch MessageChat) {
+		if ch.ID == 0 {
+			return
+		}
+		if _, dup := seen[ch.ID]; dup {
+			return
+		}
+		seen[ch.ID] = struct{}{}
+		chats = append(chats, ch)
+	}
+	for _, u := range apiResp.Result {
+		if u.Message != nil {
+			addChat(u.Message.Chat)
+		}
+		if u.ChannelPost != nil {
+			addChat(u.ChannelPost.Chat)
+		}
+		if u.MyChatMember != nil {
+			addChat(u.MyChatMember.Chat)
+		}
+	}
+	return chats, nil
 }
 
 // SetMyCommands registers the Bot's command menu with Telegram.

@@ -281,3 +281,48 @@ func TestDispatcherRetryAndSuccess(t *testing.T) {
 		t.Fatalf("expected at least 1 retry recorded before success")
 	}
 }
+
+func TestTelegramClientGetMeAndGetRecentChats(t *testing.T) {
+	client, err := NewTelegramClient(config.TelegramConfig{
+		BotToken:   "123:ABC",
+		APIBaseURL: "https://api.telegram.test",
+		Timeout:    5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewTelegramClient: %v", err)
+	}
+
+	client.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getMe"):
+			return jsonResponse(http.StatusOK, `{"ok":true,"result":{"id":777,"username":"sms_gw_bot","first_name":"SMS Bot"}}`), nil
+		case strings.HasSuffix(r.URL.Path, "/getUpdates"):
+			return jsonResponse(http.StatusOK, `{"ok":true,"result":[
+				{"update_id":1,"message":{"message_id":10,"chat":{"id":10001,"type":"private","username":"alice","first_name":"Alice"},"text":"/start"}},
+				{"update_id":2,"message":{"message_id":11,"chat":{"id":-10099887766,"type":"supergroup","title":"SMS Alerts"},"text":"hi"}},
+				{"update_id":3,"message":{"message_id":12,"chat":{"id":10001,"type":"private","username":"alice","first_name":"Alice"},"text":"again"}}
+			]}`), nil
+		default:
+			return jsonResponse(http.StatusNotFound, `{"ok":false}`), nil
+		}
+	})
+
+	me, err := client.GetMe(context.Background())
+	if err != nil {
+		t.Fatalf("GetMe failed: %v", err)
+	}
+	if me.Username != "sms_gw_bot" || me.ID != 777 {
+		t.Fatalf("unexpected BotIdentity: %+v", me)
+	}
+
+	chats, err := client.GetRecentChats(context.Background())
+	if err != nil {
+		t.Fatalf("GetRecentChats failed: %v", err)
+	}
+	if len(chats) != 2 {
+		t.Fatalf("expected 2 deduplicated chats, got %d: %+v", len(chats), chats)
+	}
+	if chats[0].ID != 10001 || chats[1].ID != -10099887766 || chats[1].Title != "SMS Alerts" {
+		t.Fatalf("unexpected chats: %+v", chats)
+	}
+}

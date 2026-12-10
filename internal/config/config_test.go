@@ -238,3 +238,71 @@ telegram: { enabled: false }
 		t.Fatalf("expected duplicate sims alias error, got %v", err)
 	}
 }
+
+func TestMarshalCommentedYAMLAndWriteAtomic(t *testing.T) {
+	examplePath := filepath.Join("..", "..", "config.example.yaml")
+	loaded, err := LoadLenient(examplePath)
+	if err != nil {
+		t.Fatalf("LoadLenient(config.example.yaml): %v", err)
+	}
+	if !LooksLikeTemplateConfig(loaded) {
+		t.Fatalf("expected config.example.yaml to be detected as template config")
+	}
+	filtered := FilterPlaceholderSIMs(loaded.SIMs)
+	if len(filtered) != 0 {
+		t.Fatalf("expected all example placeholder SIMs to be filtered out, got %+v", filtered)
+	}
+
+	cfg := &Config{
+		Devices: []DeviceConfig{
+			{Port: "/dev/ttyUSB2", Connection: "at115200"},
+		},
+		SIMs: []SIMProfileConfig{
+			{
+				ID:          "yd1",
+				Alias:       "yd1",
+				Aliases:     []string{"yd1", "main"},
+				Label:       "移动主卡",
+				ICCID:       "89860098765432101234",
+				PhoneNumber: "+8613800138001",
+			},
+		},
+		MySQL: MySQLConfig{
+			DSN: "smsd:s3cr@t@tcp(127.0.0.1:3306)/smsd?charset=utf8mb4&loc=Local&parseTime=true",
+		},
+		Telegram: TelegramConfig{
+			Enabled: boolPtr(false),
+		},
+	}
+
+	out, err := MarshalCommentedYAML(cfg)
+	if err != nil {
+		t.Fatalf("MarshalCommentedYAML failed: %v", err)
+	}
+	if !strings.Contains(string(out), "SIM 卡逻辑档案") {
+		t.Errorf("expected Chinese section comments in generated YAML:\n%s", string(out))
+	}
+
+	tmpDir := t.TempDir()
+	target := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(target, []byte("old: true\n"), 0o640); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+	backupPath, err := WriteFileAtomic(target, out, true)
+	if err != nil {
+		t.Fatalf("WriteFileAtomic failed: %v", err)
+	}
+	if backupPath == "" {
+		t.Fatalf("expected backup file path when overwriting existing config")
+	}
+	if bakBytes, err := os.ReadFile(backupPath); err != nil || string(bakBytes) != "old: true\n" {
+		t.Fatalf("unexpected backup contents: %q (err=%v)", string(bakBytes), err)
+	}
+	parsed, err := Load(target)
+	if err != nil {
+		t.Fatalf("Load(written config) failed: %v", err)
+	}
+	if len(parsed.SIMs) != 1 || parsed.SIMs[0].ICCID != "89860098765432101234" || parsed.SIMs[0].Alias != "yd1" {
+		t.Fatalf("unexpected round-tripped SIMs: %+v", parsed.SIMs)
+	}
+}
