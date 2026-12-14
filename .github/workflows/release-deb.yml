@@ -53,6 +53,28 @@ jobs:
           echo "release_tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
           echo "Computed DEB_VERSION=${DEB_VERSION}, RELEASE_TAG=${RELEASE_TAG}"
 
+  mysql-integration:
+    name: Verify migrations and SMS delivery on MariaDB
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    container: golang:bookworm
+    services:
+      db:
+        image: mariadb:11.4
+        env:
+          MARIADB_DATABASE: gammu_test
+          MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: "1"
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s --health-timeout=5s --health-retries=15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check schema, replay and notification checkpoints
+        env:
+          GAMMU_TEST_DSN: root@tcp(db:3306)/gammu_test
+        run: go test -count=1 -v -run '^TestMySQLIntegration$' ./internal/store
+
   build-deb:
     name: Build Debian Package (${{ matrix.label }} / ${{ matrix.arch }})
     needs: meta
@@ -168,6 +190,7 @@ jobs:
     name: Publish GitHub Release
     needs:
       - meta
+      - mysql-integration
       - build-deb
     if: >-
       github.event_name == 'workflow_dispatch' ||
