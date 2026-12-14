@@ -4,11 +4,14 @@ package gammu
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -109,5 +112,29 @@ func TestPollSMSPreservesCursor(t *testing.T) {
 		if len(groups[i].Parts) != 1 || groups[i].Parts[0].Location != loc || groups[i].DecodedText != "hello" {
 			t.Fatalf("expected hello at slot %d, got %+v", loc, groups[i])
 		}
+	}
+}
+
+func TestProbeCancellationInterruptsSerialRead(t *testing.T) {
+	master, path := testTTY(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := ProbeATPort(ctx, path, "at115200", "", "")
+		result <- err
+	}()
+	// Do not respond to the handshake; cancellation must wake the pending read.
+	if _, err := bufio.NewReader(master).ReadString('\r'); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("probe returned %v", err)
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("probe waited for the AT timeout")
 	}
 }

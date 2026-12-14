@@ -2,7 +2,10 @@
 
 package gammu
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+)
 
 // InitGlobal is a no-op on non-Linux or non-CGo builds.
 func InitGlobal() {}
@@ -15,7 +18,7 @@ func NewFactory() ModemFactory {
 }
 
 // ProbeATPort is only available on Linux CGo builds.
-func ProbeATPort(port, _, _, _ string) (ATPortProbeInfo, error) {
+func ProbeATPort(_ context.Context, port, _, _, _ string) (ATPortProbeInfo, error) {
 	return ATPortProbeInfo{}, fmt.Errorf("AT serial port probing is only available on linux with CGO_ENABLED=1 (port=%s)", port)
 }
 

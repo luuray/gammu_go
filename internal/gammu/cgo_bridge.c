@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -706,7 +706,22 @@ int gammu_go_serial_open(const char *device, int baud) {
     return fd;
 }
 
-int gammu_go_serial_exec_at(int fd, const char *cmd, int timeout_ms, char *out_buf, size_t out_size) {
+/* Closing the write end of the cancellation pipe wakes either phase of the
+   command. poll ignores a negative cancel_fd for non-cancellable probes. */
+static int serial_wait(int fd, int cancel_fd, short events, long long deadline) {
+    struct pollfd fds[] = {{fd, events, 0}, {cancel_fd, POLLIN, 0}};
+    for (;;) {
+        long long remaining = deadline - gammu_monotonic_ms();
+        if (remaining <= 0) return 0;
+        int rc = poll(fds, 2, (int)remaining);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc <= 0) return rc;
+        if (fds[1].revents != 0 || !(fds[0].revents & events)) return -1;
+        return 1;
+    }
+}
+
+int gammu_go_serial_exec_at(int fd, int cancel_fd, const char *cmd, int timeout_ms, char *out_buf, size_t out_size) {
     if (fd < 0 || cmd == NULL || out_buf == NULL || out_size < 2) {
         return -1;
     }
@@ -726,14 +741,15 @@ int gammu_go_serial_exec_at(int fd, const char *cmd, int timeout_ms, char *out_b
 
     size_t written = 0;
     size_t total_wire = cmd_len + 2;
+    long long deadline = gammu_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 800);
     while (written < total_wire) {
+        if (serial_wait(fd, cancel_fd, POLLOUT, deadline) <= 0) {
+            free(wire);
+            return -1;
+        }
         ssize_t n = write(fd, wire + written, total_wire - written);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                usleep(5000);
+        if (n <= 0) {
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
                 continue;
             }
             free(wire);
@@ -743,36 +759,12 @@ int gammu_go_serial_exec_at(int fd, const char *cmd, int timeout_ms, char *out_b
     }
     free(wire);
 
-    if (timeout_ms <= 0) {
-        timeout_ms = 800;
-    }
-    long long deadline = gammu_monotonic_ms() + (long long)timeout_ms;
     size_t total_read = 0;
 
     while (total_read < out_size - 1) {
-        long long remaining = deadline - gammu_monotonic_ms();
-        if (remaining <= 0) {
-            break;
-        }
-
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(fd, &rfds);
-
-        struct timeval tv;
-        tv.tv_sec = (time_t)(remaining / 1000LL);
-        tv.tv_usec = (suseconds_t)((remaining % 1000LL) * 1000LL);
-
-        int sel = select(fd + 1, &rfds, NULL, NULL, &tv);
-        if (sel < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -1;
-        }
-        if (sel == 0) {
-            break;
-        }
+        int ready = serial_wait(fd, cancel_fd, POLLIN, deadline);
+        if (ready < 0) return -1;
+        if (ready == 0) break;
 
         ssize_t n = read(fd, out_buf + total_read, (out_size - 1) - total_read);
         if (n < 0) {

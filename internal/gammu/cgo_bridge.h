@@ -62,7 +62,7 @@ const char *gammu_go_error_string(GSM_Error err);
 
 /* Lightweight POSIX termios helpers for AT probing right before GSM_InitConnection. */
 int gammu_go_serial_open(const char *device, int baud);
-int gammu_go_serial_exec_at(int fd, const char *cmd, int timeout_ms, char *out_buf, size_t out_size);
+int gammu_go_serial_exec_at(int fd, int cancel_fd, const char *cmd, int timeout_ms, char *out_buf, size_t out_size);
 void gammu_go_serial_close(int fd);
 
 #endif /* GAMMU_GO_CGO_BRIDGE_H */

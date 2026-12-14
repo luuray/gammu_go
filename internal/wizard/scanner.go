@@ -49,7 +49,7 @@ func IsSubcommand(arg string) bool {
 // Dependencies injects hardware, daemon, MySQL, and Telegram hooks for hermetic testing.
 type Dependencies struct {
 	DiscoverCandidates func(extraPorts []string) []PortCandidate
-	ProbePort          func(port, connection, iccidATCmd, numberATCmd string) (gammu.ATPortProbeInfo, error)
+	ProbePort          func(ctx context.Context, port, connection, iccidATCmd, numberATCmd string) (gammu.ATPortProbeInfo, error)
 	FetchDaemonDevices func(ctx context.Context, socketPath string) ([]control.DeviceDTO, error)
 	TestMySQL          func(ctx context.Context, cfg config.MySQLConfig) error
 	VerifyTelegram     func(ctx context.Context, cfg config.TelegramConfig) (notifier.BotIdentity, error)
@@ -337,7 +337,7 @@ func ScanPorts(ctx context.Context, opts ScanOptions, deps Dependencies) ([]Scan
 		}
 
 		sp.Source = "serial-at"
-		info, err := deps.ProbePort(cand.Port, conn, opts.ICCIDATCmd, opts.NumberATCmd)
+		info, err := deps.ProbePort(ctx, cand.Port, conn, opts.ICCIDATCmd, opts.NumberATCmd)
 		if err != nil {
 			sp.ProbeError = err.Error()
 		} else {
@@ -468,6 +468,9 @@ func RunScanCLI(ctx context.Context, args []string, stdout, stderr io.Writer, ra
 		SocketPath:  sockPath,
 	}, deps)
 
+	if ctx.Err() != nil {
+		return 130
+	}
 	if *asJSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")

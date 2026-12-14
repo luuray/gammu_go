@@ -10,8 +10,10 @@ package gammu
 import "C"
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"syscall"
 	"time"
@@ -37,10 +39,34 @@ func NewFactory() ModemFactory {
 }
 
 type cgoSerialATExecutor struct {
-	fd C.int
+	fd       C.int
+	ctx      context.Context
+	cancelFD C.int
+}
+
+func serialExecutor(ctx context.Context, fd C.int) (*cgoSerialATExecutor, func(), error) {
+	exec := &cgoSerialATExecutor{fd: fd, ctx: ctx, cancelFD: -1}
+	if ctx.Done() == nil {
+		return exec, func() {}, nil
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	exec.cancelFD = C.int(r.Fd())
+	stop := context.AfterFunc(ctx, func() { w.Close() })
+	return exec, func() {
+		if stop() {
+			w.Close()
+		}
+		r.Close()
+	}, nil
 }
 
 func (e *cgoSerialATExecutor) ExecAT(cmd string, timeout time.Duration) (string, error) {
+	if err := e.ctx.Err(); err != nil {
+		return "", err
+	}
 	cCmd := C.CString(cmd)
 	defer C.free(unsafe.Pointer(cCmd))
 
@@ -50,7 +76,10 @@ func (e *cgoSerialATExecutor) ExecAT(cmd string, timeout time.Duration) (string,
 	}
 
 	var buf [4096]C.char
-	n := C.gammu_go_serial_exec_at(e.fd, cCmd, C.int(timeoutMs), &buf[0], C.size_t(len(buf)))
+	n := C.gammu_go_serial_exec_at(e.fd, e.cancelFD, cCmd, C.int(timeoutMs), &buf[0], C.size_t(len(buf)))
+	if err := e.ctx.Err(); err != nil {
+		return "", err
+	}
 	if n < 0 {
 		return "", fmt.Errorf("serial AT exec %q failed", cmd)
 	}
@@ -59,7 +88,10 @@ func (e *cgoSerialATExecutor) ExecAT(cmd string, timeout time.Duration) (string,
 
 // ProbeATPort opens a Linux TTY device briefly via POSIX termios, probes AT responsiveness,
 // modem model/IMEI, SIM state, ICCID, and MSISDN, and closes the file descriptor immediately.
-func ProbeATPort(port, connection, iccidATCmd, numberATCmd string) (ATPortProbeInfo, error) {
+func ProbeATPort(ctx context.Context, port, connection, iccidATCmd, numberATCmd string) (ATPortProbeInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return ATPortProbeInfo{}, err
+	}
 	baud := ParseBaudFromConnection(connection)
 	if baud <= 0 {
 		baud = 115200
@@ -80,7 +112,13 @@ func ProbeATPort(port, connection, iccidATCmd, numberATCmd string) (ATPortProbeI
 	}
 	defer C.gammu_go_serial_close(fd)
 
-	return ProbeATModem(&cgoSerialATExecutor{fd: fd}, iccidATCmd, numberATCmd), nil
+	exec, closeExec, err := serialExecutor(ctx, fd)
+	if err != nil {
+		return ATPortProbeInfo{}, err
+	}
+	defer closeExec()
+	info := ProbeATModem(exec, iccidATCmd, numberATCmd)
+	return info, ctx.Err()
 }
 
 // Open probes SIM ICCID/PhoneNumber via AT commands (when using an AT connection),
@@ -101,7 +139,8 @@ func (f *LibGammuFactory) Open(opts OpenOptions) (Modem, error) {
 	var simIdent SIMIdentity
 	if baud := ParseBaudFromConnection(opts.Connection); baud > 0 {
 		if fd := C.gammu_go_serial_open(cDevice, C.int(baud)); fd >= 0 {
-			simIdent = ProbeSIMIdentity(&cgoSerialATExecutor{fd: fd}, opts.ICCIDATCmd, opts.NumberATCmd)
+			exec := &cgoSerialATExecutor{fd: fd, ctx: context.Background(), cancelFD: -1}
+			simIdent = ProbeSIMIdentity(exec, opts.ICCIDATCmd, opts.NumberATCmd)
 			C.gammu_go_serial_close(fd)
 		}
 	}

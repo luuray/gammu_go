@@ -44,7 +44,7 @@ func TestWizardFullFlowFromExampleTemplate(t *testing.T) {
 				{Port: "/dev/ttyUSB6"}, // SIMCom primary AT (CUCC SIM, with MSISDN)
 			}
 		},
-		ProbePort: func(port, conn, _, _ string) (gammu.ATPortProbeInfo, error) {
+		ProbePort: func(_ context.Context, port, conn, _, _ string) (gammu.ATPortProbeInfo, error) {
 			switch port {
 			case "/dev/ttyUSB0":
 				return gammu.ATPortProbeInfo{ATResponsive: false}, nil
@@ -291,7 +291,7 @@ telegram:
 				},
 			}, nil
 		},
-		ProbePort: func(port, _, _, _ string) (gammu.ATPortProbeInfo, error) {
+		ProbePort: func(_ context.Context, port, _, _, _ string) (gammu.ATPortProbeInfo, error) {
 			t.Fatalf("should not probe %s via raw serial when running daemon already holds it online", port)
 			return gammu.ATPortProbeInfo{}, nil
 		},
@@ -367,7 +367,7 @@ func TestRunScanCLIJSONAndDaemonMerge(t *testing.T) {
 				{Port: "/dev/ttyUSB2", State: "online", IMEI: "860000111122223", ICCID: "89860011112222333399"},
 			}, nil
 		},
-		ProbePort: func(port, _, _, _ string) (gammu.ATPortProbeInfo, error) {
+		ProbePort: func(_ context.Context, port, _, _, _ string) (gammu.ATPortProbeInfo, error) {
 			return gammu.ATPortProbeInfo{
 				ATResponsive: true,
 				Model:        "Air780E",
@@ -402,6 +402,35 @@ func TestRunScanCLIJSONAndDaemonMerge(t *testing.T) {
 type lockedBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
+}
+
+func TestDoubleInterruptDuringProbe(t *testing.T) {
+	signals := make(chan os.Signal, 2)
+	deps := &Dependencies{
+		SignalCh: signals,
+		DiscoverCandidates: func([]string) []PortCandidate {
+			return []PortCandidate{{Port: "mock"}}
+		},
+		FetchDaemonDevices: func(context.Context, string) ([]control.DeviceDTO, error) {
+			return nil, os.ErrNotExist
+		},
+		ProbePort: func(ctx context.Context, _, _, _, _ string) (gammu.ATPortProbeInfo, error) {
+			signals <- os.Interrupt
+			signals <- os.Interrupt
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+				t.Error("probe did not receive cancellation")
+			}
+			return gammu.ATPortProbeInfo{}, ctx.Err()
+		},
+	}
+	var stderr bytes.Buffer
+	args := []string{"-config", filepath.Join(t.TempDir(), "config.yaml"), "-only", "devices"}
+	code := RunWizardCLI(t.Context(), args, strings.NewReader("\n"), io.Discard, &stderr, "test", deps)
+	if code != 130 || !strings.Contains(stderr.String(), "两次 Ctrl+C") {
+		t.Fatalf("code=%d: %s", code, stderr.String())
+	}
 }
 
 func (b *lockedBuffer) Write(p []byte) (int, error) {
