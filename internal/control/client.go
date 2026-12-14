@@ -8,11 +8,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/luuray/gammu_go/internal/config"
+	"github.com/luuray/gammu_go/internal/gammu"
 )
 
 // DialFunc establishes a connection to the local control server (defaults to Unix socket dial).
@@ -84,6 +86,12 @@ func (c *Client) Devices(ctx context.Context) ([]DeviceDTO, error) {
 		return nil, err
 	}
 	return resp, nil
+}
+
+func (c *Client) ProbeSIM(ctx context.Context, port string) (gammu.SIMIdentity, error) {
+	var sim gammu.SIMIdentity
+	err := c.doJSON(ctx, http.MethodPost, "/v1/probe-sim?port="+url.QueryEscape(port), nil, &sim)
+	return sim, err
 }
 
 // Send dispatches POST /v1/send to transmit an SMS via the running daemon.

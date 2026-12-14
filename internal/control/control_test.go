@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luuray/gammu_go/internal/gammu"
 	"github.com/luuray/gammu_go/internal/store"
 	"github.com/luuray/gammu_go/internal/worker"
 )
@@ -76,6 +77,12 @@ func (f *fakeCtrl) Version() string                          { return f.version 
 func (f *fakeCtrl) InboxStorageMode() string                 { return f.inboxMode }
 func (f *fakeCtrl) DBHealth() store.DBHealthSnapshot         { return f.dbHealth }
 func (f *fakeCtrl) DeviceSnapshots() []worker.DeviceStatusSnapshot { return f.snaps }
+func (f *fakeCtrl) ProbeSIM(_ context.Context, port string) (gammu.SIMIdentity, error) {
+	if port != "/dev/serial/by-path/usb-0:2:1.0+1" {
+		return gammu.SIMIdentity{}, errors.New("unknown port")
+	}
+	return gammu.SIMIdentity{ICCID: "8986001234567890001", PhoneNumber: "+8613800000000"}, nil
+}
 func (f *fakeCtrl) QueueStats(context.Context) (store.QueueStats, error) {
 	return f.stats, nil
 }
@@ -160,6 +167,11 @@ func TestControlCLIStatusDevicesSendAndAliasEndToEnd(t *testing.T) {
 	}()
 
 	ctx := context.Background()
+
+	live, err := NewClient("mock", ln.DialContext).ProbeSIM(ctx, "/dev/serial/by-path/usb-0:2:1.0+1")
+	if err != nil || live.ICCID != "8986001234567890001" || live.PhoneNumber != "+8613800000000" {
+		t.Fatalf("probe SIM response: %+v %v", live, err)
+	}
 
 	// 1. CLI `status` human output
 	var out, errBuf bytes.Buffer

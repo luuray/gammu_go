@@ -301,6 +301,9 @@ func (c *daemonController) Version() string                          { return c.
 func (c *daemonController) InboxStorageMode() string                 { return c.inboxMode }
 func (c *daemonController) DBHealth() store.DBHealthSnapshot         { return c.store.DBHealth() }
 func (c *daemonController) DeviceSnapshots() []worker.DeviceStatusSnapshot { return c.mgr.Snapshots() }
+func (c *daemonController) ProbeSIM(ctx context.Context, port string) (gammu.SIMIdentity, error) {
+	return c.mgr.ProbeSIM(ctx, port)
+}
 func (c *daemonController) QueueStats(ctx context.Context) (store.QueueStats, error) {
 	return c.store.GetQueueStats(ctx)
 }

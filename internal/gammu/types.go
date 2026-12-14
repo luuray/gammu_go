@@ -100,6 +100,8 @@ type Modem interface {
 	ReadDeviceInfo() (DeviceInfo, error)
 	// ReadSIMIdentity must query the hardware, never the connection snapshot.
 	ReadSIMIdentity(ctx context.Context) (SIMIdentity, error)
+	// ReadFullSIMIdentity also requests the number when ICCID is available.
+	ReadFullSIMIdentity(ctx context.Context) (SIMIdentity, error)
 	PollSMSGroups() ([]LinkedSMSGroup, error)
 	DeleteSMSLocation(location int) error
 	SendSMS(recipient, text string, partTimeout time.Duration) (SendSMSResult, error)

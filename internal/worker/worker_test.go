@@ -168,6 +168,37 @@ func (m *mockModem) ReadSIMIdentity(context.Context) (gammu.SIMIdentity, error) 
 	return gammu.SIMIdentity{ICCID: m.info.ICCID, PhoneNumber: m.info.PhoneNumber}, nil
 }
 
+func (m *mockModem) ReadFullSIMIdentity(ctx context.Context) (gammu.SIMIdentity, error) {
+	return m.ReadSIMIdentity(ctx)
+}
+
+func TestProbeSIMReadsHardwareAndDisconnectsOnSwap(t *testing.T) {
+	node := NodeIdentity{Dev: 1, Ino: 2}
+	w := NewDeviceWorker(config.DeviceConfig{Port: "tty1", PollInterval: time.Hour, HeartbeatInterval: time.Hour},
+		nil, newMemStore(), nil, WorkerOptions{NodeInspector: func(string) (NodeIdentity, error) { return node, nil }})
+	w.connectedNode = node
+	w.modem = &mockModem{info: gammu.DeviceInfo{ICCID: "89860000000000000002"}}
+	w.status.State = StateOnline
+	w.status.ICCID = "89860000000000000001"
+	w.lastInfo.ICCID = w.status.ICCID
+	mgr := &Manager{workers: []*DeviceWorker{w}}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.runConnectedLoop(ctx)
+	}()
+	live, err := mgr.ProbeSIM(ctx, "tty1")
+	if err != nil || live.ICCID != "89860000000000000002" {
+		t.Fatalf("expected new SIM, got %+v: %v", live, err)
+	}
+	<-done
+	if w.Snapshot().State != StateOffline || w.modem != nil {
+		t.Fatal("worker continued to poll under the old identity")
+	}
+}
+
 func TestSendChecksCancellationAndLiveSIM(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

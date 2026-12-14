@@ -90,6 +90,31 @@ func (m *Manager) StartedAt() time.Time {
 	return m.startedAt
 }
 
+// ProbeSIM targets an exact configured port, never an alias or a cached SIM ID.
+func (m *Manager) ProbeSIM(ctx context.Context, port string) (gammu.SIMIdentity, error) {
+	for _, w := range m.workers {
+		if w.cfg.Port != port {
+			continue
+		}
+		if w.Snapshot().State != StateOnline {
+			return gammu.SIMIdentity{}, fmt.Errorf("串口 %s 不在线", port)
+		}
+		job := probeJob{ctx: ctx, resp: make(chan probeResult, 1)}
+		select {
+		case <-ctx.Done():
+			return gammu.SIMIdentity{}, ctx.Err()
+		case w.probeCh <- job:
+		}
+		select {
+		case <-ctx.Done():
+			return gammu.SIMIdentity{}, ctx.Err()
+		case res := <-job.resp:
+			return res.sim, res.err
+		}
+	}
+	return gammu.SIMIdentity{}, fmt.Errorf("未配置串口 %s", port)
+}
+
 type matchedWorker struct {
 	worker *DeviceWorker
 	snap   DeviceStatusSnapshot

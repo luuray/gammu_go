@@ -81,6 +81,16 @@ type workerSendResp struct {
 	err     error
 }
 
+type probeJob struct {
+	ctx  context.Context
+	resp chan probeResult
+}
+
+type probeResult struct {
+	sim gammu.SIMIdentity
+	err error
+}
+
 // WorkerOptions configures optional hooks and runtime dependencies for DeviceWorker.
 type WorkerOptions struct {
 	GammuDebug          bool
@@ -112,6 +122,7 @@ type DeviceWorker struct {
 	bootDoneOnce sync.Once
 	bootDoneCh   chan struct{}
 	sendCh       chan workerSendJob
+	probeCh      chan probeJob
 
 	statusMu sync.RWMutex
 	status   DeviceStatusSnapshot
@@ -176,6 +187,7 @@ func NewDeviceWorker(
 		assembler:     NewMultipartAssembler(cfg.MultipartTimeout),
 		bootDoneCh:    make(chan struct{}),
 		sendCh:        make(chan workerSendJob, 8),
+		probeCh:       make(chan probeJob),
 		backoff:       cfg.ReconnectBackoff,
 		activeSIM: ResolvedSIM{
 			EffectiveID:  slotID,
@@ -446,6 +458,8 @@ func (w *DeviceWorker) runConnectedLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case job := <-w.probeCh:
+			w.executeProbe(ctx, job)
 		case job := <-w.sendCh:
 			if !w.verifyDeviceNode(ctx) {
 				job.respCh <- workerSendResp{err: errors.New("串口设备节点已断开，无法发送短信")}
@@ -463,6 +477,41 @@ func (w *DeviceWorker) runConnectedLoop(ctx context.Context) {
 			}
 			w.heartbeatOnce(ctx)
 		}
+	}
+}
+
+// executeProbe runs on the same thread as polling and sending. Only values
+// read from the modem can be used as evidence for a new serial binding.
+func (w *DeviceWorker) executeProbe(ctx context.Context, job probeJob) {
+	if !w.verifyDeviceNode(ctx) {
+		job.resp <- probeResult{err: errors.New("读卡前串口设备已变更")}
+		return
+	}
+	probeCtx, cancel := context.WithCancel(job.ctx)
+	stop := context.AfterFunc(ctx, cancel)
+	defer stop()
+	defer cancel()
+	if err := probeCtx.Err(); err != nil {
+		job.resp <- probeResult{err: err}
+		return
+	}
+	live, err := w.modem.ReadFullSIMIdentity(probeCtx)
+	if err == nil && !w.verifyDeviceNode(ctx) {
+		err = errors.New("读卡期间串口设备已变更")
+	}
+	if err == nil && live.ICCID == "" && live.PhoneNumber == "" {
+		err = errors.New("无法实时读取 ICCID 或本机号码")
+	}
+	job.resp <- probeResult{sim: live, err: err}
+	if err != nil {
+		return
+	}
+	// A hot swap need not change the USB node. Reconnect before polling
+	// another message with the previous SIM's cached identity.
+	prevID, nextID := config.CanonicalICCID(w.lastInfo.ICCID), config.CanonicalICCID(live.ICCID)
+	prevNum, nextNum := config.CanonicalPhoneDigits(w.lastInfo.PhoneNumber), config.CanonicalPhoneDigits(live.PhoneNumber)
+	if (nextID != "" && nextID != prevID) || (nextNum != "" && nextNum != prevNum) {
+		w.handleRuntimeDisconnect(ctx, "实时读卡发现 SIM 身份变化，重新连接")
 	}
 }
 

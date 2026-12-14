@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/luuray/gammu_go/internal/gammu"
 	"github.com/luuray/gammu_go/internal/store"
 	"github.com/luuray/gammu_go/internal/worker"
 )
@@ -28,6 +29,7 @@ type Controller interface {
 	InboxStorageMode() string
 	DBHealth() store.DBHealthSnapshot
 	DeviceSnapshots() []worker.DeviceStatusSnapshot
+	ProbeSIM(ctx context.Context, port string) (gammu.SIMIdentity, error)
 	QueueStats(ctx context.Context) (store.QueueStats, error)
 	SendSMS(ctx context.Context, selector, recipient, text, creatorID string) (worker.SendSMSOutcome, error)
 	BindSIMAlias(ctx context.Context, selector, alias, label string) (worker.ResolvedSIM, string, error)
@@ -118,6 +120,7 @@ func NewServer(ctrl Controller, socketPath string, logger *slog.Logger) *Server 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/status", s.handleStatus)
 	mux.HandleFunc("/v1/devices", s.handleDevices)
+	mux.HandleFunc("POST /v1/probe-sim", s.handleProbeSIM)
 	mux.HandleFunc("/v1/send", s.handleSend)
 	mux.HandleFunc("/v1/alias", s.handleAlias)
 
@@ -208,6 +211,22 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 	}
 	devices, _ := s.buildDeviceDTOs(s.now())
 	writeJSON(w, http.StatusOK, devices)
+}
+
+func (s *Server) handleProbeSIM(w http.ResponseWriter, r *http.Request) {
+	port := strings.TrimSpace(r.URL.Query().Get("port"))
+	if port == "" {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "port is required"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	sim, err := s.ctrl.ProbeSIM(ctx, port)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, sim)
 }
 
 func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {

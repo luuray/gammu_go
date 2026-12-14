@@ -113,6 +113,9 @@ func TestPollSMSPreservesCursor(t *testing.T) {
 		if swapped.Load() && cmd == "AT+ICCID" {
 			return "+ICCID: 89860000000000000002\r\nOK"
 		}
+		if swapped.Load() && cmd == "AT+CNUM" {
+			return "+CNUM: \"\",\"+1234567899\",145\r\nOK"
+		}
 		return testATResponse(cmd)
 	})
 	modem, err := NewFactory().Open(OpenOptions{Port: path, Connection: "at115200", Model: "at"})
@@ -138,6 +141,10 @@ func TestPollSMSPreservesCursor(t *testing.T) {
 	live, err := modem.ReadSIMIdentity(t.Context())
 	if err != nil || live.ICCID != "89860000000000000002" {
 		t.Fatalf("expected new SIM on the same open modem: %+v, err=%v", live, err)
+	}
+	live, err = modem.ReadFullSIMIdentity(t.Context())
+	if err != nil || live.ICCID != "89860000000000000002" || live.PhoneNumber != "+1234567899" {
+		t.Fatalf("expected fresh ICCID and phone number: %+v, err=%v", live, err)
 	}
 }
 

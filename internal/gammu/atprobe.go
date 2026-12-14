@@ -14,8 +14,8 @@ type ATExecutor interface {
 
 // SIMIdentity stores SIM card identifiers obtained via AT commands on TTY connect.
 type SIMIdentity struct {
-	ICCID       string
-	PhoneNumber string
+	ICCID       string `json:"iccid"`
+	PhoneNumber string `json:"phone_number"`
 }
 
 // ATPortProbeInfo holds hardware, SIM presence, ICCID, and MSISDN metadata gathered

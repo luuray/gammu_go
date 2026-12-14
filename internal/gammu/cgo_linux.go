@@ -174,6 +174,14 @@ type cgoModem struct {
 }
 
 func (m *cgoModem) ReadSIMIdentity(ctx context.Context) (SIMIdentity, error) {
+	return m.readSIMIdentity(ctx, false)
+}
+
+func (m *cgoModem) ReadFullSIMIdentity(ctx context.Context) (SIMIdentity, error) {
+	return m.readSIMIdentity(ctx, true)
+}
+
+func (m *cgoModem) readSIMIdentity(ctx context.Context, full bool) (SIMIdentity, error) {
 	var live SIMIdentity
 	if m.sm == nil {
 		return live, errors.New("modem already closed")
@@ -184,7 +192,7 @@ func (m *cgoModem) ReadSIMIdentity(ctx context.Context) (SIMIdentity, error) {
 			return live, err
 		}
 		defer release()
-		if m.simIdent.ICCID != "" {
+		if !full && m.simIdent.ICCID != "" {
 			live.ICCID = queryICCID(exec, m.opts.ICCIDATCmd)
 			return live, ctx.Err()
 		}
@@ -194,6 +202,9 @@ func (m *cgoModem) ReadSIMIdentity(ctx context.Context) (SIMIdentity, error) {
 		// MEM_ON fallback: use only the freshly read number, not m.simIdent.
 		var info C.gammu_device_info_t
 		if code := C.gammu_go_read_info(m.sm, &info); code != C.ERR_NONE {
+			if full && live.ICCID != "" {
+				return live, ctx.Err()
+			}
 			return live, wrapGammuError("read_sim", code)
 		}
 		live.PhoneNumber = C.GoString(&info.phone_number[0])
