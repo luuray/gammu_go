@@ -226,20 +226,43 @@ func TestRebindRequiresUnambiguousIdentityAndLink(t *testing.T) {
 	strong := ScannedPort{Port: "strong", ATResponsive: true, ICCID: sim.ICCID, ByPath: "/dev/serial/by-path/right"}
 	conflict := weak
 	conflict.ICCID = "8986000000000000002"
-	if _, _, err := findSIMPort(sim, []ScannedPort{conflict}); err == nil {
+	if got, _ := matchingSIMPorts(sim, []ScannedPort{conflict}, nil); len(got) != 0 {
 		t.Fatal("number overrode a conflicting ICCID")
 	}
 	for _, ports := range [][]ScannedPort{{weak, strong}, {strong, weak}} {
-		if got, _, err := findSIMPort(sim, ports); err != nil || got.Port != strong.Port {
-			t.Fatalf("ICCID should win: %v %v", got, err)
+		if got, _ := matchingSIMPorts(sim, ports, nil); len(got) != 1 || got[0].Port != strong.Port {
+			t.Fatalf("ICCID should win: %v", got)
 		}
 	}
 	other := strong
 	other.Port, other.ByPath = "other", "/dev/serial/by-path/other"
-	if _, _, err := findSIMPort(sim, []ScannedPort{strong, other}); err == nil {
+	p := newPrompter(strings.NewReader("\n"), io.Discard, 0, nil)
+	defer p.close()
+	if _, link, err := chooseATPort(p, []ScannedPort{strong, other}, "old", "by-path"); err != nil || link != "" {
 		t.Fatal("accepted ambiguous identity")
 	}
 	if _, err := rebindLink(strong, "/dev/serial/by-id/original", "keep"); err == nil {
 		t.Fatal("silently changed link format")
+	}
+}
+
+func TestChooseATPortAfterUSBMove(t *testing.T) {
+	ports := []ScannedPort{
+		{Port: "tty2", ByPath: "/dev/serial/by-path/pci-usb-0:5:1.2-port0", ByIDPath: "/dev/serial/by-id/modem-if02-port0"},
+		{Port: "tty3", ByPath: "/dev/serial/by-path/pci-usb-0:5:1.10-port0", ByIDPath: "/dev/serial/by-id/modem-if0a-port0"},
+	}
+	for _, tc := range []struct{ old, format, input, want string }{
+		{"/dev/serial/by-path/pci-usb-0:3:1.10-port0", "keep", "", "tty3"},
+		{"/dev/serial/by-id/old-if0a-port0", "by-path", "", "tty3"},
+		{"/dev/serial/by-path/pci-usb-0:3:1.2-port0", "by-id", "", "tty2"},
+		{"missing", "by-path", "invalid\n3\n2\n", "tty3"},
+		{"missing", "by-path", "\n", ""},
+	} {
+		p := newPrompter(strings.NewReader(tc.input), io.Discard, 0, nil)
+		got, _, err := chooseATPort(p, ports, tc.old, tc.format)
+		p.close()
+		if err != nil || got.Port != tc.want {
+			t.Fatalf("%+v: got %s, %v", tc, got.Port, err)
+		}
 	}
 }

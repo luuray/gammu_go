@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 
@@ -33,7 +34,7 @@ func matchSIM(sim config.SIMProfileConfig, port ScannedPort) string {
 	return ""
 }
 
-func findSIMPort(sim config.SIMProfileConfig, ports []ScannedPort) (ScannedPort, string, error) {
+func matchingSIMPorts(sim config.SIMProfileConfig, ports []ScannedPort, knownICCIDs map[string]bool) ([]ScannedPort, string) {
 	var matches []ScannedPort
 	var method string
 	for _, port := range ports {
@@ -41,6 +42,9 @@ func findSIMPort(sim config.SIMProfileConfig, ports []ScannedPort) (ScannedPort,
 			continue
 		}
 		m := matchSIM(sim, port)
+		if m == byPhone && knownICCIDs[config.CanonicalICCID(port.ICCID)] {
+			continue
+		}
 		if m == "" || (method == byICCID && m != byICCID) {
 			continue
 		}
@@ -50,20 +54,76 @@ func findSIMPort(sim config.SIMProfileConfig, ports []ScannedPort) (ScannedPort,
 		}
 		matches = append(matches, port)
 	}
-	switch len(matches) {
-	case 0:
-		return ScannedPort{}, "", fmt.Errorf("未匹配到在线 SIM")
-	case 1:
-		return matches[0], method, nil
-	default:
-		// Multiple AT interfaces can report the same SIM. Keep an exact
-		// known interface, but never guess a new one by enumeration order.
-		for _, port := range matches {
-			if sim.LastPort != "" && (sim.LastPort == port.Port || sim.LastPort == port.ByPath || sim.LastPort == port.ByIDPath) {
-				return port, method, nil
-			}
+	return matches, method
+}
+
+// udev uses decimal in USB topology names (:1.10), hex in IDs (-if0a).
+var usbInterfaceSuffix = regexp.MustCompile(`(?::[0-9]+\.([0-9]+)|-if([0-9a-fA-F]{2}))(?:-port[0-9]+)?$`)
+
+func usbInterface(path string) int {
+	match := usbInterfaceSuffix.FindStringSubmatch(filepath.Base(path))
+	if match == nil {
+		return -1
+	}
+	raw, base := match[1], 10
+	if raw == "" {
+		raw, base = match[2], 16
+	}
+	n, err := strconv.ParseUint(raw, base, 8)
+	if err != nil {
+		return -1
+	}
+	return int(n)
+}
+
+func chooseATPort(p *prompter, matches []ScannedPort, old, format string) (ScannedPort, string, error) {
+	type candidate struct {
+		port ScannedPort
+		link string
+	}
+	var choices []candidate
+	original := usbInterface(old)
+	var preferred []candidate
+	for _, port := range matches {
+		link, err := rebindLink(port, old, format)
+		if err != nil {
+			fmt.Fprintf(p.out, "  跳过，%v。\n", err)
+			continue
 		}
-		return ScannedPort{}, "", fmt.Errorf("%s 匹配到多个串口，无法确定目标", method)
+		if old == port.Port || old == port.ByIDPath || old == port.ByPath {
+			return port, link, nil
+		}
+		c := candidate{port, link}
+		choices = append(choices, c)
+		if original >= 0 && usbInterface(link) == original {
+			preferred = append(preferred, c)
+		}
+	}
+	if len(choices) == 0 {
+		return ScannedPort{}, "", nil
+	}
+	if len(choices) == 1 {
+		return choices[0].port, choices[0].link, nil
+	}
+	if len(preferred) == 1 {
+		fmt.Fprintf(p.out, "  已匹配原 USB 接口号 %d。\n", original)
+		return preferred[0].port, preferred[0].link, nil
+	}
+	for i, c := range choices {
+		fmt.Fprintf(p.out, "  %d) %s → %s（IMEI %s，ICCID %s）\n", i+1, c.port.Port, c.link, dashVal(c.port.IMEI), dashVal(c.port.ICCID))
+	}
+	for {
+		raw, err := p.askLine("匹配到多个 AT 口，请选择目标编号（0 跳过）", "0")
+		if err != nil {
+			return ScannedPort{}, "", err
+		}
+		if raw == "0" {
+			return ScannedPort{}, "", nil
+		}
+		if n, err := strconv.Atoi(raw); err == nil && n >= 1 && n <= len(choices) {
+			return choices[n-1].port, choices[n-1].link, nil
+		}
+		fmt.Fprintln(p.out, "请输入有效的 AT 口编号。")
 	}
 }
 
@@ -207,16 +267,12 @@ func runRebind(ctx context.Context, p *prompter, out io.Writer, cfg *config.Conf
 	devices, sims := slices.Clone(cfg.Devices), slices.Clone(cfg.SIMs)
 	for i, sim := range cfg.SIMs {
 		fmt.Fprintf(out, "\nSIM %s（ICCID %s，本机号码 %s）", dashVal(sim.ID), dashVal(sim.ICCID), dashVal(sim.PhoneNumber))
-		port, method, err := findSIMPort(sim, ports)
-		if err != nil {
-			fmt.Fprintf(out, "：跳过，%v。\n", err)
+		matches, method := matchingSIMPorts(sim, ports, knownICCIDs)
+		if len(matches) == 0 {
+			fmt.Fprintln(out, "：跳过，未匹配到在线 SIM。")
 			continue
 		}
-		if method == byPhone && knownICCIDs[config.CanonicalICCID(port.ICCID)] {
-			fmt.Fprintln(out, "：跳过，该串口的 ICCID 属于其他 SIM 档案。")
-			continue
-		}
-		fmt.Fprintf(out, "：按%s匹配到 %s\n", method, port.Port)
+		fmt.Fprintf(out, "：按%s匹配到 %d 个串口\n", method, len(matches))
 		idx, err := rebindDevice(p, cfg, sim, reserved)
 		if err != nil {
 			return nil, running, err
@@ -225,9 +281,11 @@ func runRebind(ctx context.Context, p *prompter, out io.Writer, cfg *config.Conf
 			continue
 		}
 		old := cfg.Devices[idx].Port
-		link, err := rebindLink(port, old, format)
+		port, link, err := chooseATPort(p, matches, old, format)
 		if err != nil {
-			fmt.Fprintf(out, "  跳过，%v。\n", err)
+			return nil, running, err
+		}
+		if link == "" {
 			continue
 		}
 		reserved[old] = true
