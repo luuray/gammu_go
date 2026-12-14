@@ -124,17 +124,6 @@ func main() {
 			cfg.Telegram.MaxRetries,
 			cfg.Telegram.RetryScanInterval,
 		)
-		quiet, err = disp.EnableQuietHours(cfg.Telegram.DND, st)
-		if err != nil {
-			logger.Error("initialize Telegram quiet hours failed", "error", err)
-			os.Exit(1)
-		}
-		if st.DBHealth().Online {
-			if err := quiet.Load(ctx); err != nil {
-				logger.Warn("load quiet hours failed; dispatcher will retry", "error", err)
-			}
-		}
-		disp.Start(ctx)
 		triggerFn = disp.Trigger
 	}
 
@@ -147,6 +136,19 @@ func main() {
 		TriggerNotifier:     triggerFn,
 		LockOSThread:        true,
 	})
+	if disp != nil {
+		quiet, err = disp.EnableQuietHours(cfg.Telegram.DND, st, mgr.Snapshots)
+		if err != nil {
+			logger.Error("initialize Telegram quiet hours failed", "error", err)
+			os.Exit(1)
+		}
+		if st.DBHealth().Online {
+			if err := quiet.Load(ctx); err != nil {
+				logger.Warn("load quiet hours failed; dispatcher will retry", "error", err)
+			}
+		}
+		disp.Start(ctx)
+	}
 	if st.DBHealth().Online {
 		if err := mgr.LoadAliasesFromStore(ctx); err != nil {
 			logger.Warn("load persisted SIM aliases from MySQL failed, continuing with config profiles only", "error", err)
@@ -187,6 +189,12 @@ func main() {
 			}
 			alertCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
+			// A degraded startup may not have loaded Telegram overrides yet.
+			if online {
+				if err := quiet.Load(alertCtx); err != nil {
+					logger.Warn("load quiet hours before MySQL recovery alert", "error", err)
+				}
+			}
 			disp.DatabaseAlert(alertCtx, message)
 		},
 	)

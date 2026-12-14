@@ -11,6 +11,7 @@ import (
 
 	"github.com/luuray/gammu_go/internal/config"
 	"github.com/luuray/gammu_go/internal/store"
+	"github.com/luuray/gammu_go/internal/worker"
 )
 
 type DNDStore interface {
@@ -57,17 +58,18 @@ type QuietHours struct {
 	now     func() time.Time
 	wake    func()
 
-	alertMu sync.Mutex
-	alerts  []store.NotificationTask
+	snapshots func() []worker.DeviceStatusSnapshot
+	alertMu   sync.Mutex
+	alerts    []store.NotificationTask
 }
 
-func (d *Dispatcher) EnableQuietHours(cfg config.DNDConfig, db DNDStore) (*QuietHours, error) {
+func (d *Dispatcher) EnableQuietHours(cfg config.DNDConfig, db DNDStore, snapshots func() []worker.DeviceStatusSnapshot) (*QuietHours, error) {
 	cfg.ApplyDefaults()
 	schedule, err := cfg.Schedule()
 	if err != nil {
 		return nil, err
 	}
-	q := &QuietHours{base: cfg, store: db, now: time.Now, wake: d.Trigger}
+	q := &QuietHours{base: cfg, store: db, now: time.Now, wake: d.Trigger, snapshots: snapshots}
 	q.state.Store(&quietState{cfg: cfg, schedule: schedule})
 	d.quiet = q
 	if client, ok := d.sender.(*TelegramClient); ok {
@@ -129,7 +131,8 @@ func (q *QuietHours) classify(ctx context.Context, task *store.NotificationTask)
 	return true, nil
 }
 
-func buildDigest(tasks []store.NotificationTask, now time.Time, loc *time.Location) string {
+func (q *QuietHours) buildDigest(tasks []store.NotificationTask) string {
+	now, loc := q.now(), q.state.Load().schedule.Location
 	items := slices.Clone(tasks)
 	slices.SortStableFunc(items, func(a, b store.NotificationTask) int {
 		return a.ReceivingTime.Compare(b.ReceivingTime)
@@ -151,7 +154,13 @@ func buildDigest(tasks []store.NotificationTask, now time.Time, loc *time.Locati
 		}
 		if item.EventType == store.EventTypeSMS {
 			sms++
-			key := deviceDisplayName(item.DeviceLabel, item.PhoneID)
+			key := worker.SIMKeyFor(item.SIMICCID, item.SIMNumber)
+			if key == "" {
+				key = "id:" + item.PhoneID
+				if item.PhoneID == "" {
+					key = "port:" + item.DevicePort
+				}
+			}
 			if len(cards[key]) == 0 {
 				groups = append(groups, key)
 			}
@@ -172,7 +181,12 @@ func buildDigest(tasks []store.NotificationTask, now time.Time, loc *time.Locati
 	fmt.Fprintf(&b, "☀️ 免打扰消息汇总\n%s → %s\n短信 %d 条 ｜ 系统通知 %d 条\n",
 		start.In(loc).Format(stamp), now.In(loc).Format(stamp), sms, len(items)-sms)
 	for _, key := range groups {
-		fmt.Fprintf(&b, "\n📱 %s · %d 条\n", key, len(cards[key]))
+		last := cards[key][len(cards[key])-1]
+		name := deviceDisplayName(last.DeviceLabel, last.PhoneID)
+		if name == "" {
+			name = key
+		}
+		fmt.Fprintf(&b, "\n📱 %s · %d 条\n", name, len(cards[key]))
 		for _, item := range cards[key] {
 			fmt.Fprintf(&b, "%s  %s\n%s\n", item.ReceivingTime.In(loc).Format(stamp), item.SenderNumber, item.Content)
 		}
@@ -186,6 +200,10 @@ func buildDigest(tasks []store.NotificationTask, now time.Time, loc *time.Locati
 			}
 			b.WriteByte('\n')
 		}
+	}
+	if q.snapshots != nil {
+		snaps := q.snapshots()
+		fmt.Fprintf(&b, "\n当前设备在线：%d/%d", countOnline(snaps), len(snaps))
 	}
 	return b.String()
 }
@@ -220,7 +238,7 @@ func (d *Dispatcher) drainHeld(ctx context.Context, force bool) error {
 				return nil
 			}
 			leader := digest[0]
-			leader.Summary = buildDigest(digest, q.now(), q.state.Load().schedule.Location)
+			leader.Summary = q.buildDigest(digest)
 			if err := q.store.FreezeDigest(ctx, ids, leader.Summary); err != nil {
 				return err
 			}
@@ -295,7 +313,7 @@ func (d *Dispatcher) drainAlerts(ctx context.Context, force bool) {
 	}
 	if len(digest) > 0 {
 		leader := digest[0]
-		leader.Summary = buildDigest(digest, q.now(), q.state.Load().schedule.Location)
+		leader.Summary = q.buildDigest(digest)
 		leader.Force = force
 		if !d.sendAlert(ctx, leader) {
 			retry = append(retry, leader)

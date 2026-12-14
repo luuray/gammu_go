@@ -301,6 +301,16 @@ func (h *CommandHandler) reply(ctx context.Context, chatID string, replyToMsgID 
 	}
 }
 
+func countOnline(snaps []worker.DeviceStatusSnapshot) int {
+	n := 0
+	for _, s := range snaps {
+		if s.State == worker.StateOnline {
+			n++
+		}
+	}
+	return n
+}
+
 func (h *CommandHandler) buildStatusReply(ctx context.Context) string {
 	now := h.now()
 	uptime := now.Sub(h.ctrl.StartedAt()).Truncate(time.Second)
@@ -309,12 +319,7 @@ func (h *CommandHandler) buildStatusReply(ctx context.Context) string {
 	}
 
 	snaps := h.ctrl.DeviceSnapshots()
-	onlineCount := 0
-	for _, s := range snaps {
-		if s.State == worker.StateOnline {
-			onlineCount++
-		}
-	}
+	onlineCount := countOnline(snaps)
 
 	var b strings.Builder
 	b.WriteString("<b>📊 gammu-smsd-go 服务状态</b>\n")

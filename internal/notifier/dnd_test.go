@@ -12,6 +12,7 @@ import (
 
 	"github.com/luuray/gammu_go/internal/config"
 	"github.com/luuray/gammu_go/internal/store"
+	"github.com/luuray/gammu_go/internal/worker"
 )
 
 type quietDB struct {
@@ -103,8 +104,8 @@ func TestQuietDigestResumesAfterRestart(t *testing.T) {
 	now := time.Date(2026, 12, 14, 16, 0, 0, 0, time.UTC)
 	db := &quietDB{}
 	db.tasks = []store.NotificationTask{
-		{ID: 1, EventType: "sms", PhoneID: "main", ReceivingTime: now, Content: "later <&>"},
-		{ID: 2, EventType: "sms", PhoneID: "main", ReceivingTime: now.Add(-time.Minute), Content: "first"},
+		{ID: 1, EventType: "sms", PhoneID: "main", SIMNumber: "13800000000", ReceivingTime: now, Content: "later <&>"},
+		{ID: 2, EventType: "sms", PhoneID: "old", SIMNumber: "13800000000", ReceivingTime: now.Add(-time.Minute), Content: "first"},
 		{ID: 3, EventType: "device_alert", Content: "offline", ReceivingTime: now},
 		{ID: 4, EventType: "device_alert", Content: "offline", ReceivingTime: now},
 	}
@@ -112,7 +113,7 @@ func TestQuietDigestResumesAfterRestart(t *testing.T) {
 	c := quietTestClient(t, func(req sendMessageReq) int {
 		calls = append(calls, req.ChatID)
 		if strings.Index(req.Text, "first") < 0 || strings.Index(req.Text, "first") >= strings.Index(req.Text, "later &lt;&amp;&gt;") ||
-			!strings.Contains(req.Text, "共 2 次") || !strings.Contains(req.Text, "短信 2 条") {
+			!strings.Contains(req.Text, "共 2 次") || !strings.Contains(req.Text, "main · 2 条") || !strings.Contains(req.Text, "在线：1/2") {
 			t.Fatalf("unexpected digest: %s", req.Text)
 		}
 		if len(calls) == 2 {
@@ -122,7 +123,9 @@ func TestQuietDigestResumesAfterRestart(t *testing.T) {
 	})
 	drain := func() {
 		d := NewDispatcher(db, c, nil, 3, time.Second)
-		q, err := d.EnableQuietHours(config.DNDConfig{Enabled: true}, db)
+		q, err := d.EnableQuietHours(config.DNDConfig{Enabled: true}, db, func() []worker.DeviceStatusSnapshot {
+			return []worker.DeviceStatusSnapshot{{State: worker.StateOnline}, {}}
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -150,7 +153,7 @@ func TestQuietPoliciesAndDirectAlerts(t *testing.T) {
 		return 200
 	})
 	d := NewDispatcher(db, c, nil, 3, time.Second)
-	q, err := d.EnableQuietHours(config.DNDConfig{Enabled: true, SMS: "silent", System: "defer"}, db)
+	q, err := d.EnableQuietHours(config.DNDConfig{Enabled: true, SMS: "silent", System: "defer"}, db, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +207,7 @@ func TestDNDCommands(t *testing.T) {
 	})
 	now := time.Date(2026, 12, 14, 4, 0, 0, 0, time.UTC)
 	d := NewDispatcher(db, c, nil, 3, time.Second)
-	q, err := d.EnableQuietHours(config.DNDConfig{}, db)
+	q, err := d.EnableQuietHours(config.DNDConfig{}, db, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
