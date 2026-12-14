@@ -7,7 +7,7 @@
   - 运行期间通过**设备节点 `(Dev, Ino)` 漂移检测** + **`libgammu` 错误分级判定**，实时捕获 USB 拔插、掉线重枚举、AT 假死等故障，立即释放失效句柄与串口锁、将 Gammu `phones` 表置为离线，并在硬件恢复后自动重连、排空离线期间滞留在 SIM 卡的短信。
 - **长短信（UDH）驻卡等待拼接**：分片未收齐前暂不删卡，收齐或超过 `multipart_timeout` 后完整拼合入库并一次性清理所有槽位。
 - **100% 兼容原版 Gammu MySQL 表结构 & 自动重连自愈**：复用 `gammu` / `inbox` / `phones` / `sentitems` 表，不破坏老库字段；内置连接池活性保活（自动注入拨号/读写超时、`CheckConnLiveness`、`conn_max_idle_time`）、遇坏连接/服务端重启时自动清空失效空闲池并透明重试事务；即便启动或运行期间 MySQL 长时间不可用也不会崩溃，新短信会安全保留在 SIM 卡内不删除，并通过 Telegram 直连发送数据库断连/恢复告警，待 MySQL 恢复后自动补建表、重载别名并补入库推送。
-- **连接后自动 AT 识别 SIM 序列号（ICCID）与本机手机号**：每次 TTY 串口连接或断线重连时，通过 POSIX `termios` 依次自动探测 `AT+ICCID` / `AT+QCCID` / `AT+CCID` / `AT^ICCID?` / `AT+CRSM=176,12258,0,0,10`（3GPP `EF_ICCID` BCD 通用解码）获取 SIM 卡 ICCID，并尝试 `AT+CNUM` / `AT+CPBS="ON"` + `AT+CPBR=1,5`（以及 `libgammu` `MEM_ON` 回退）获取本机号码，随后彻底释放临时句柄交由 `libgammu` 独占接管；结果将自动呈现在启动日志、来信推送、恢复告警及 `/status`、`/devices` 命令中（也可通过 `devices[].iccid_at_cmd` / `number_at_cmd` 自定义专属模组指令）。
+- **AT 识别与发信复核**：连接或重连时通过 `AT+ICCID` / `AT+QCCID` / `AT+CCID` / `AT^ICCID?` / `AT+CRSM=176,12258,0,0,10` 读取 ICCID，通过 `AT+CNUM` / `AT+CPBS="ON"` + `AT+CPBR=1,5` 或 `libgammu` `MEM_ON` 读取本机号。可用 `devices[].iccid_at_cmd` / `number_at_cmd` 自定义查询指令。同一串口的工作线程在调用 libgammu 发信前通过保留的 AT 句柄复核目标 ICCID（仅有号码时复核号码）；已知身份无法核实或不匹配时中止发信。
 - **动态 SIM 身份绑定与防 TTY 漂移**：将物理 TTY 串口池（`devices:`）与逻辑 SIM 档案/别名（`sims:` 及运行时 `/alias` 命令）解耦；即使重启或 USB Hub 重置导致 `/dev/ttyUSB0` 与 `/dev/ttyUSB2` 顺序互换，收到短信写入 Gammu `inbox.RecipientID`、推送 Telegram 以及通过 `/send <别名/号码/ICCID/尾号>` 发信都能自动跟随真实的 SIM 卡而非死板绑定端口，并在发信执行前二次校验 `ICCID` 防止串卡。
 - **Telegram Bot 交互命令**：服务启动时自动通过 `setMyCommands` 注册命令菜单，支持长轮询接收 `/status`、`/devices`、`/send <卡别名/号码/ICCID/尾号> <收件人> <内容>`、`/alias <卡标识> <新别名> [备注]` 及 `/help`。
 - **本地命令行管理工具（CLI）与交互式配置向导**：提供 `gammu-smsd-go wizard`（自动扫描本机 TTY、探测 SIM 卡 `ICCID`/本机号/`IMEI`、去重同模组双 AT 口、引导配置别名/MySQL/Telegram 并测试连通性）与 `gammu-smsd-go scan` 只读探测命令；守护进程同时监听本地 Unix Domain Socket（`/run/gammu-smsd-go/gammu-smsd-go.sock`，不暴露任何网络端口），支持 `status`、`devices`、`send`、`alias`（均支持 `-json` 输出）。
@@ -31,6 +31,9 @@ sudo dnf install -y gcc pkgconf-pkg-config gammu-devel
 ```bash
 # 运行单元测试（跨平台支持）
 make test
+
+# Linux + libgammu 下自动运行隔离的伪串口测试。MariaDB 集成测试需指定一次性空库：
+GAMMU_TEST_DSN='root@tcp(127.0.0.1:3306)/gammu_test' go test -count=1 -run '^TestMySQLIntegration$' ./internal/store
 
 # 在 Linux 上使用 CGo 链接 libgammu 编译
 make build
@@ -60,11 +63,14 @@ cp config.example.yaml config.yaml
 ```
 
 ### 兼容原版 Gammu MySQL 的关键选项
+- **升级现有部署**：默认自动迁移会补建 `sms_part_receipts`、`telegram_notify_parts`、`telegram_notify_delivery` 三张辅助表。设置 `mysql.auto_migrate: false` 时，请先在目标库执行新版 [`deploy/sql/gammu_mysql.sql`](deploy/sql/gammu_mysql.sql)，再启动新版服务。向导的 MySQL 连通性测试只执行 Ping，不会建表。服务自动开启 DSN 的 `parseTime=true`。
+- `delete_after_store: false` 时保留卡内短信。每个分片的槽位、原始时间、正文和 UDH 等信息参与生成指纹，与入库事务一起记录。重复轮询、重启和部分删卡失败时会跳过已入库分片，删除成功或发现槽位已清空后释放记录。
+- Telegram 按队列任务和 Chat ID 保存已确认的分段进度。一个会话失败不会阻止投递到其他会话；重试从尚未确认的段继续。若 Telegram 已接收但响应丢失，或本地进度写入失败，仍可能重复投递。
 - 建表 SQL 位于 [`deploy/sql/gammu_mysql.sql`](deploy/sql/gammu_mysql.sql)。开启 `mysql.auto_migrate: true` 时程序会自动幂等创建缺失的表，**绝不会对已有的 `gammu`、`inbox`、`phones` 表执行 `ALTER TABLE`**。
 - `mysql.inbox_storage_mode`：
   - `merged`（默认推荐）：长短信拼合完成后在 `inbox` 写入 **1 条完整记录**（`TextDecoded` 为完整正文，`Text` 按 Gammu 规范写入大端 UCS-2BE 十六进制串，`RecipientID` 写入对应设备的 `phone_id`）。
   - `raw_parts`（严格兼容 Kalkun / PlaySMS 等原版前端）：按原始 PDU 分片带 `UDH` Hex 逐行写入 `inbox`，推送到 Telegram 的仍然是完整拼接后的一条消息。
-- `mysql.mark_inbox_processed_on_push`：默认 `false`，保持 `inbox.Processed = 'false'`，避免干扰你现有的其他业务系统读取 `inbox`。
+- `mysql.mark_inbox_processed_on_push`：默认 `false`。开启后，全部目标推送成功时在同一事务中标记队列和该短信关联的所有 `inbox` 分片。旧版本已入队的任务仅有首条记录 ID。
 
 ---
 
@@ -169,6 +175,7 @@ sudo usermod -aG gammu-smsd <你的用户名>
 
 ## 七、常见问题排查
 
+- **取消操作**：向导中 5 秒内连续按两次 Ctrl+C 可中止输入或串口探测。发送请求在排队时取消会跳过发送；如果已提交给模组后超时，请先确认发送结果再决定是否重试。
 - **启动提示部分 TTY 未就绪**：请检查 `sudo ls -l /dev/ttyUSB*` 权限及用户是否在 `dialout` 组；确认没有同时运行原版 `gammu-smsd` 或 `ModemManager` 占用同一串口（建议停用 `ModemManager`：`sudo systemctl disable --now ModemManager`）。
 - **开启底层 AT 指令日志**：将 `log.level: "debug"` 且 `log.gammu_debug: true` 即可实时输出 `libgammu` 与模组的完整 AT 交互日志。
 - **Telegram 推送受限或超时**：在 `telegram.proxy_url` 中配置 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:1080`；网络中断期间所有短信已安全保存在 MySQL `inbox` 与 `telegram_notify_queue`，恢复后自动续推。
