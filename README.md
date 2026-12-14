@@ -98,6 +98,20 @@ cp config.example.yaml config.yaml
    ```
    重载规则：`sudo udevadm control --reload-rules && sudo udevadm trigger`
 
+### 更换 USB 插口或移动 SIM 后重绑定串口
+
+```bash
+sudo gammu-smsd-go rebind -config /etc/gammu-smsd-go/config.yaml
+# 也可以指定所有匹配设备的目标格式
+sudo gammu-smsd-go rebind -format by-path  # 或 -format by-id
+```
+
+`rebind`（等价于 `wizard -only rebind`，向导选项 6）会重新扫描，优先按完整 ICCID 查找 SIM，缺少 ICCID 时按本机号码匹配。双方 ICCID 不一致时不会仅凭号码重绑。默认 `-format keep` 沿用每个设备原有的 `by-path` 或 `by-id` 格式，普通 TTY 优先转为 `by-path`，其次为 `by-id`。
+
+向导将 SIM 上次对应的 `devices[].port` 记在 `sims[].last_port`，仅用于重绑定。旧配置缺少该记录且有多张卡或多个串口时，请按提示选择每张卡原来的设备编号。原设备的轮询参数、标签等随该卡保留。未匹配、无法区分多个 AT 口或没有目标软链接时会跳过该卡；最终端口冲突时取消写入。
+
+核对新旧路径后确认，向导会备份原配置并写入新绑定。运行中的服务需执行 `sudo systemctl restart gammu-smsd-go` 加载新配置。
+
 ---
 
 ## 四、Linux `systemd` 部署

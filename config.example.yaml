@@ -58,6 +58,7 @@ sims:
     label: "移动主卡"
     iccid: "89860011112222333344"   # 自动忽略大小写与第 20 位 F 填充差异
     phone_number: "+8613800138000"  # 若 SIM 卡芯片未写入本机号(AT+CNUM为空)，自动补充此号码
+    # last_port: "/dev/ttyUSB0"      # 向导记录的原设备路径，仅供 rebind 按 ICCID / 本机号码重绑定时使用
 
   - id: "cucc_sub"
     alias: "lt1"
