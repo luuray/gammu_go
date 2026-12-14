@@ -129,13 +129,6 @@ func (m *memStore) EnqueueDeviceAlert(_ context.Context, alert store.DeviceAlert
 	return int64(len(m.alerts)), nil
 }
 
-func (m *memStore) FetchPendingNotifications(context.Context, int) ([]store.NotificationTask, error) {
-	return nil, nil
-}
-func (m *memStore) MarkNotificationSent(context.Context, int64, int64) error { return nil }
-func (m *memStore) MarkNotificationRetry(context.Context, int64, time.Time, string, bool) error {
-	return nil
-}
 func (m *memStore) Close() error { return nil }
 
 type mockModem struct {

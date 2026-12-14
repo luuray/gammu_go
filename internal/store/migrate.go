@@ -120,6 +120,13 @@ var migrationStatements = []string{
 		inbox_id INT UNSIGNED NOT NULL,
 		PRIMARY KEY (queue_id, inbox_id)
 	) ENGINE=InnoDB`,
+
+	`CREATE TABLE IF NOT EXISTS telegram_notify_delivery (
+		queue_id BIGINT UNSIGNED NOT NULL,
+		chat_id VARBINARY(255) NOT NULL,
+		delivered_chunks INT UNSIGNED NOT NULL,
+		PRIMARY KEY (queue_id, chat_id)
+	) ENGINE=InnoDB`,
 }
 
 // AutoMigrate idempotently ensures Gammu-compatible tables, telegram_notify_queue, and

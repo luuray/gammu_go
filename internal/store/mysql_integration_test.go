@@ -62,6 +62,19 @@ func TestMySQLIntegration(t *testing.T) {
 	if err != nil || len(tasks) != 1 || tasks[0].ID != id || !tasks[0].ReceivingTime.Equal(at) {
 		t.Fatalf("queue round-trip: %+v, err=%v", tasks, err)
 	}
+	for _, chat := range []string{"A", "B"} {
+		if err := st.RecordNotificationProgress(ctx, id, chat, 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.RecordNotificationProgress(ctx, id, "A", 1); err != nil {
+		t.Fatal(err)
+	}
+	// A limit of one must not truncate the joined per-chat checkpoints.
+	tasks, err = st.FetchPendingNotifications(ctx, 1)
+	if err != nil || len(tasks) != 1 || tasks[0].Delivered["A"] != 2 || tasks[0].Delivered["B"] != 2 {
+		t.Fatalf("lost checkpoints: %+v, err=%v", tasks, err)
+	}
 	if err := st.MarkNotificationSent(ctx, id, 0); err != nil {
 		t.Fatal(err)
 	}

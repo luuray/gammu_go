@@ -35,7 +35,7 @@ func (e *RetryAfterError) Error() string {
 
 // Sender abstracts message delivery to Telegram (used by Dispatcher and tests).
 type Sender interface {
-	SendTask(ctx context.Context, task store.NotificationTask) error
+	SendTask(ctx context.Context, task store.NotificationTask, checkpoint func(string, int) error) error
 }
 
 // TelegramClient sends formatted HTML messages and handles Bot API command polling.
@@ -114,8 +114,10 @@ func NewTelegramClient(cfg config.TelegramConfig) (*TelegramClient, error) {
 	}
 
 	chatIDs := make([]string, 0, len(cfg.ChatIDs))
+	seen := make(map[string]bool)
 	for _, id := range cfg.ChatIDs {
-		if trimmed := strings.TrimSpace(id); trimmed != "" {
+		if trimmed := strings.TrimSpace(id); trimmed != "" && !seen[trimmed] {
+			seen[trimmed] = true
 			chatIDs = append(chatIDs, trimmed)
 		}
 	}
@@ -140,17 +142,29 @@ func NewTelegramClient(cfg config.TelegramConfig) (*TelegramClient, error) {
 	}, nil
 }
 
-// SendTask formats a notification task and delivers it to every configured chat ID.
-func (c *TelegramClient) SendTask(ctx context.Context, task store.NotificationTask) error {
+// SendTask resumes each chat independently. Stop at its first failed chunk to
+// preserve order, but keep delivering to the other chats.
+func (c *TelegramClient) SendTask(ctx context.Context, task store.NotificationTask, checkpoint func(string, int) error) error {
 	chunks := formatTaskChunks(task)
+	var failures []error
 	for _, chatID := range c.chatIDs {
-		for _, text := range chunks {
-			if err := c.sendMessage(ctx, chatID, text); err != nil {
+		for i := task.Delivered[chatID]; i < len(chunks); i++ {
+			if err := ctx.Err(); err != nil {
 				return err
+			}
+			if err := c.sendMessage(ctx, chatID, chunks[i]); err != nil {
+				failures = append(failures, fmt.Errorf("chat %s chunk %d: %w", chatID, i+1, err))
+				break
+			}
+			if checkpoint != nil {
+				if err := checkpoint(chatID, i+1); err != nil {
+					failures = append(failures, fmt.Errorf("record progress for chat %s: %w", chatID, err))
+					break
+				}
 			}
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 type sendMessageReq struct {

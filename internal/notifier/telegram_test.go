@@ -74,7 +74,7 @@ func TestTelegramClientHTMLEscapingMultiChatAndChunking(t *testing.T) {
 		PartInfo:      "2/2",
 	}
 
-	if err := client.SendTask(context.Background(), task); err != nil {
+	if err := client.SendTask(context.Background(), task, nil); err != nil {
 		t.Fatalf("SendTask: %v", err)
 	}
 
@@ -130,7 +130,7 @@ func TestTelegramClientRateLimit429(t *testing.T) {
 		SenderNumber:  "10086",
 		ReceivingTime: time.Now(),
 		Content:       "hi",
-	})
+	}, nil)
 	ra, ok := ExtractRetryAfter(err)
 	if !ok {
 		t.Fatalf("expected RetryAfterError, got %v", err)
@@ -164,7 +164,7 @@ func TestBotErrorsDoNotExposeToken(t *testing.T) {
 	c.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return jsonResponse(429, `{"description":"1234%3ATEST_SECRET","parameters":{"retry_after":20}}`), nil
 	})
-	err = c.SendTask(ctx, store.NotificationTask{Content: "test"})
+	err = c.SendTask(ctx, store.NotificationTask{Content: "test"}, nil)
 	if d, ok := ExtractRetryAfter(err); !ok || d != 20*time.Second || strings.Contains(err.Error(), "TEST_SECRET") {
 		t.Fatalf("unsafe or missing retry information: %v", err)
 	}
@@ -190,7 +190,6 @@ func TestTelegramClientProxyConfiguration(t *testing.T) {
 }
 
 type fakeNotifyStore struct {
-	store.Store
 	mu           sync.Mutex
 	tasks        []store.NotificationTask
 	sentIDs      []int64
@@ -198,26 +197,21 @@ type fakeNotifyStore struct {
 	failedIDs    []int64
 }
 
-func (f *fakeNotifyStore) SaveIncomingSMS(context.Context, store.IncomingSMSRecord) (int64, int64, error) {
-	return 0, 0, nil
+func (f *fakeNotifyStore) RecordNotificationProgress(_ context.Context, queueID int64, chatID string, delivered int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.tasks {
+		task := &f.tasks[i]
+		if task.ID == queueID {
+			if task.Delivered == nil {
+				task.Delivered = map[string]int{}
+			}
+			task.Delivered[chatID] = delivered
+			return nil
+		}
+	}
+	return errors.New("task not found")
 }
-func (f *fakeNotifyStore) RecordSentSMS(context.Context, store.SentSMSRecord) error { return nil }
-func (f *fakeNotifyStore) UpsertPhoneOnline(context.Context, store.PhoneStatus) error { return nil }
-func (f *fakeNotifyStore) MarkPhoneOffline(context.Context, string, string) error     { return nil }
-func (f *fakeNotifyStore) EnqueueDeviceAlert(context.Context, store.DeviceAlertRecord) (int64, error) {
-	return 0, nil
-}
-func (f *fakeNotifyStore) GetQueueStats(context.Context) (store.QueueStats, error) {
-	return store.QueueStats{}, nil
-}
-func (f *fakeNotifyStore) UpsertSIMAlias(context.Context, store.SIMAliasRecord) error { return nil }
-func (f *fakeNotifyStore) ListSIMAliases(context.Context) ([]store.SIMAliasRecord, error) {
-	return nil, nil
-}
-func (f *fakeNotifyStore) DBHealth() store.DBHealthSnapshot {
-	return store.DBHealthSnapshot{Online: true, Migrated: true}
-}
-func (f *fakeNotifyStore) Close() error { return nil }
 
 func (f *fakeNotifyStore) FetchPendingNotifications(_ context.Context, limit int) ([]store.NotificationTask, error) {
 	f.mu.Lock()
@@ -311,6 +305,45 @@ func TestDispatcherRetryAndSuccess(t *testing.T) {
 	}
 	if st.retryUpdates < 1 {
 		t.Fatalf("expected at least 1 retry recorded before success")
+	}
+}
+
+func TestDispatcherResumesEachChatAfterRestart(t *testing.T) {
+	task := store.NotificationTask{ID: 1, Content: strings.Repeat("长", 5000)}
+	st := &fakeNotifyStore{tasks: []store.NotificationTask{task}}
+	var calls []string
+	attempt := func(fail bool) {
+		t.Helper()
+		c, err := NewTelegramClient(config.TelegramConfig{
+			APIBaseURL: "https://example.invalid", BotToken: "test", ChatIDs: []string{"A", "B", "C", " A "},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var req sendMessageReq
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatal(err)
+			}
+			chunk := "1"
+			if strings.HasPrefix(req.Text, "<b>[续 ") {
+				chunk = "2"
+			}
+			calls = append(calls, req.ChatID+chunk)
+			if fail && req.ChatID == "B" && chunk == "2" {
+				return jsonResponse(503, `{"ok":false}`), nil
+			}
+			return jsonResponse(200, `{"ok":true}`), nil
+		})
+		NewDispatcher(st, c, nil, 3, time.Second).drain(t.Context())
+	}
+	attempt(true)
+	attempt(false)
+	if got := strings.Join(calls, " "); got != "A1 A2 B1 B2 C1 C2 B2" {
+		t.Fatalf("unexpected delivery sequence: %s", got)
+	}
+	if len(st.sentIDs) != 1 || st.retryUpdates != 1 {
+		t.Fatalf("sent=%v retries=%d", st.sentIDs, st.retryUpdates)
 	}
 }
 

@@ -98,6 +98,7 @@ type NotificationTask struct {
 	Content       string
 	PartInfo      string
 	RetryCount    int
+	Delivered     map[string]int // Number of acknowledged chunks by Telegram chat ID
 }
 
 // SIMAliasRecord persists a user-defined shortcut alias bound to a physical SIM card key.
@@ -142,7 +143,7 @@ type DBHealthSnapshot struct {
 	ReconnectCount int
 }
 
-// Store defines the persistence operations required by TTY workers and the Telegram dispatcher.
+// Store defines the persistence operations required by TTY workers and the controller.
 type Store interface {
 	SaveIncomingSMS(ctx context.Context, rec IncomingSMSRecord) (inboxID int64, queueID int64, err error)
 	ListSMSReceipts(ctx context.Context, simKey string) (map[PartKey]bool, error)
@@ -151,9 +152,6 @@ type Store interface {
 	UpsertPhoneOnline(ctx context.Context, st PhoneStatus) error
 	MarkPhoneOffline(ctx context.Context, phoneID, imei string) error
 	EnqueueDeviceAlert(ctx context.Context, alert DeviceAlertRecord) (int64, error)
-	FetchPendingNotifications(ctx context.Context, limit int) ([]NotificationTask, error)
-	MarkNotificationSent(ctx context.Context, queueID, inboxID int64) error
-	MarkNotificationRetry(ctx context.Context, queueID int64, nextRetryAt time.Time, lastErr string, markFailed bool) error
 	GetQueueStats(ctx context.Context) (QueueStats, error)
 	UpsertSIMAlias(ctx context.Context, rec SIMAliasRecord) error
 	ListSIMAliases(ctx context.Context) ([]SIMAliasRecord, error)
@@ -891,12 +889,16 @@ func (s *MySQLStore) FetchPendingNotifications(ctx context.Context, limit int) (
 	if limit <= 0 {
 		limit = 20
 	}
+	// Limit queue rows before joining so the final task always has all its checkpoints.
 	const querySQL = `
-SELECT id, event_type, inbox_id, phone_id, device_label, device_port, sim_iccid, sim_number, sender_number, smsc_number, receiving_time, content, part_info, retry_count
-FROM telegram_notify_queue
-WHERE status = 'pending' AND next_retry_at <= NOW()
-ORDER BY id ASC
-LIMIT ?`
+SELECT q.*, d.chat_id, d.delivered_chunks
+FROM (
+	SELECT id, event_type, inbox_id, phone_id, device_label, device_port, sim_iccid, sim_number, sender_number, smsc_number, receiving_time, content, part_info, retry_count
+	FROM telegram_notify_queue
+	WHERE status = 'pending' AND next_retry_at <= NOW()
+	ORDER BY id ASC LIMIT ?
+) q LEFT JOIN telegram_notify_delivery d ON d.queue_id = q.id
+ORDER BY q.id ASC`
 
 	var tasks []NotificationTask
 	err := s.withRetry(ctx, "fetch_pending_notifications", func() error {
@@ -909,6 +911,8 @@ LIMIT ?`
 		var local []NotificationTask
 		for rows.Next() {
 			var t NotificationTask
+			var chat sql.NullString
+			var count sql.NullInt64
 			if err := rows.Scan(
 				&t.ID,
 				&t.EventType,
@@ -924,10 +928,18 @@ LIMIT ?`
 				&t.Content,
 				&t.PartInfo,
 				&t.RetryCount,
+				&chat,
+				&count,
 			); err != nil {
 				return fmt.Errorf("scan notification task: %w", err)
 			}
-			local = append(local, t)
+			if len(local) == 0 || local[len(local)-1].ID != t.ID {
+				t.Delivered = make(map[string]int)
+				local = append(local, t)
+			}
+			if chat.Valid {
+				local[len(local)-1].Delivered[chat.String] = int(count.Int64)
+			}
 		}
 		if err := rows.Err(); err != nil {
 			return fmt.Errorf("iterate notification tasks: %w", err)
@@ -936,6 +948,15 @@ LIMIT ?`
 		return nil
 	})
 	return tasks, err
+}
+
+func (s *MySQLStore) RecordNotificationProgress(ctx context.Context, queueID int64, chatID string, delivered int) error {
+	return s.withRetry(ctx, "record_notification_progress", func() error {
+		_, err := s.db.ExecContext(ctx, `INSERT INTO telegram_notify_delivery (queue_id, chat_id, delivered_chunks)
+			VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE delivered_chunks = GREATEST(delivered_chunks, VALUES(delivered_chunks))`,
+			queueID, chatID, delivered)
+		return err
+	})
 }
 
 // MarkNotificationSent marks a notification task as sent and optionally updates Gammu's inbox.Processed.

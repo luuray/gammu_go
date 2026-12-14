@@ -119,3 +119,11 @@ CREATE TABLE IF NOT EXISTS telegram_notify_parts (
   inbox_id INT UNSIGNED NOT NULL,
   PRIMARY KEY (queue_id, inbox_id)
 ) ENGINE=InnoDB;
+
+-- Telegram acknowledgement checkpoints for independent chat/chunk retries.
+CREATE TABLE IF NOT EXISTS telegram_notify_delivery (
+  queue_id BIGINT UNSIGNED NOT NULL,
+  chat_id VARBINARY(255) NOT NULL,
+  delivered_chunks INT UNSIGNED NOT NULL,
+  PRIMARY KEY (queue_id, chat_id)
+) ENGINE=InnoDB;

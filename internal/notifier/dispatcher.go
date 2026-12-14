@@ -15,10 +15,17 @@ const (
 	defaultFetchBatchSize   = 20
 )
 
+type NotificationStore interface {
+	FetchPendingNotifications(ctx context.Context, limit int) ([]store.NotificationTask, error)
+	RecordNotificationProgress(ctx context.Context, queueID int64, chatID string, delivered int) error
+	MarkNotificationSent(ctx context.Context, queueID, inboxID int64) error
+	MarkNotificationRetry(ctx context.Context, queueID int64, nextRetryAt time.Time, lastErr string, markFailed bool) error
+}
+
 // Dispatcher asynchronously consumes `telegram_notify_queue`, delivering messages
 // immediately upon Trigger() and retrying failed tasks with exponential backoff.
 type Dispatcher struct {
-	store             store.Store
+	store             NotificationStore
 	sender            Sender
 	logger            *slog.Logger
 	maxRetries        int
@@ -32,7 +39,7 @@ type Dispatcher struct {
 
 // NewDispatcher creates a background notification dispatcher.
 func NewDispatcher(
-	st store.Store,
+	st NotificationStore,
 	sender Sender,
 	logger *slog.Logger,
 	maxRetries int,
@@ -129,7 +136,12 @@ func (d *Dispatcher) drain(ctx context.Context) {
 }
 
 func (d *Dispatcher) processOne(ctx context.Context, task store.NotificationTask) {
-	err := d.sender.SendTask(ctx, task)
+	err := d.sender.SendTask(ctx, task, func(chatID string, delivered int) error {
+		// Even if shutdown races an acknowledgement, try to retain that progress.
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return d.store.RecordNotificationProgress(saveCtx, task.ID, chatID, delivered)
+	})
 	if err == nil {
 		if markErr := d.store.MarkNotificationSent(ctx, task.ID, task.InboxID); markErr != nil {
 			d.logger.Error("mark telegram notification sent failed", "queue_id", task.ID, "error", markErr)
