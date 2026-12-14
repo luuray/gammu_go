@@ -346,6 +346,9 @@ func TestNormalizeMySQLDSNTimeoutsAndLiveness(t *testing.T) {
 	if parsedCustom.Timeout != 9*time.Second || parsedCustom.ReadTimeout != 20*time.Second {
 		t.Fatalf("expected custom timeouts preserved, got dial=%v read=%v", parsedCustom.Timeout, parsedCustom.ReadTimeout)
 	}
+	if !parsedCustom.ParseTime {
+		t.Fatal("queue timestamps require parseTime even when the DSN omits it")
+	}
 }
 
 func TestTransientDisconnectRetryDuringSaveIncomingSMS(t *testing.T) {

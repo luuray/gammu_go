@@ -200,7 +200,19 @@ func normalizeMySQLDSN(raw string) string {
 		parsed.WriteTimeout = 15 * time.Second
 	}
 	parsed.CheckConnLiveness = true
+	// The notification queue scans DATETIME directly into time.Time.
+	parsed.ParseTime = true
 	return parsed.FormatDSN()
+}
+
+// PingMySQL checks credentials and connectivity without running schema migrations.
+func PingMySQL(ctx context.Context, dsn string) error {
+	db, err := sql.Open("mysql", normalizeMySQLDSN(dsn))
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return db.PingContext(ctx)
 }
 
 // OpenMySQL initializes the MySQL connection pool and probes connectivity.

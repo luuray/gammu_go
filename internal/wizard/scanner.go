@@ -106,24 +106,9 @@ func defaultFetchDaemonDevices(ctx context.Context, socketPath string) ([]contro
 }
 
 func defaultTestMySQL(ctx context.Context, cfg config.MySQLConfig) error {
-	testCfg := cfg
-	testCfg.ConnectRetries = 1
-	testCfg.ConnectRetryInterval = time.Second
 	tCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	st, err := store.OpenMySQL(tCtx, testCfg)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = st.Close() }()
-	health := st.DBHealth()
-	if !health.Online {
-		if health.LastError != "" {
-			return fmt.Errorf("%s", health.LastError)
-		}
-		return fmt.Errorf("MySQL 连接未就绪")
-	}
-	return nil
+	return store.PingMySQL(tCtx, cfg.DSN)
 }
 
 func defaultVerifyTelegram(ctx context.Context, cfg config.TelegramConfig) (notifier.BotIdentity, error) {
