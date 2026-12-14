@@ -162,9 +162,15 @@ func runRebind(ctx context.Context, p *prompter, out io.Writer, cfg *config.Conf
 	}
 
 	fmt.Fprintln(out, "正在扫描串口，按 ICCID / 本机号码重绑定 serial 软链接…")
+	opts.LiveSIM = true
 	ports, running := ScanPorts(ctx, opts, deps)
 	if ctx.Err() != nil || p.isAborted() {
 		return false, running, p.abortError()
+	}
+	for _, port := range ports {
+		if port.Source == "daemon" && port.ProbeError != "" {
+			fmt.Fprintf(out, "%s：%s，已跳过该串口。\n", port.Port, port.ProbeError)
+		}
 	}
 	devices, sims := slices.Clone(cfg.Devices), slices.Clone(cfg.SIMs)
 	for i, sim := range cfg.SIMs {

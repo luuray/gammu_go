@@ -41,9 +41,15 @@ telegram: {enabled: false}
 		},
 		FetchDaemonDevices: func(context.Context, string) ([]control.DeviceDTO, error) {
 			return []control.DeviceDTO{
-				{Port: "tty1", State: "online", PhoneNumber: "13900012345"},
-				{Port: "tty2", State: "online", ICCID: "8986001234567890001F"},
+				{Port: "tty1", State: "online", ICCID: "8986001234567890001F"},
+				{Port: "tty2", State: "online", PhoneNumber: "13900012345"},
 			}, nil
+		},
+		ProbeDaemonSIM: func(_ context.Context, _, port string) (gammu.SIMIdentity, error) {
+			if port == "tty1" {
+				return gammu.SIMIdentity{PhoneNumber: "13900012345"}, nil
+			}
+			return gammu.SIMIdentity{ICCID: "8986001234567890001F"}, nil
 		},
 		ProbePort: func(_ context.Context, port, _, _, _ string) (gammu.ATPortProbeInfo, error) {
 			if port != "tty3" {

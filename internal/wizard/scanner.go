@@ -51,6 +51,7 @@ type Dependencies struct {
 	DiscoverCandidates func(extraPorts []string) []PortCandidate
 	ProbePort          func(ctx context.Context, port, connection, iccidATCmd, numberATCmd string) (gammu.ATPortProbeInfo, error)
 	FetchDaemonDevices func(ctx context.Context, socketPath string) ([]control.DeviceDTO, error)
+	ProbeDaemonSIM     func(ctx context.Context, socketPath, port string) (gammu.SIMIdentity, error)
 	TestMySQL          func(ctx context.Context, cfg config.MySQLConfig) error
 	VerifyTelegram     func(ctx context.Context, cfg config.TelegramConfig) (notifier.BotIdentity, error)
 	FetchTelegramChats func(ctx context.Context, cfg config.TelegramConfig) ([]notifier.MessageChat, error)
@@ -73,6 +74,11 @@ func (d *Dependencies) withDefaults() Dependencies {
 	}
 	if out.FetchDaemonDevices == nil {
 		out.FetchDaemonDevices = defaultFetchDaemonDevices
+	}
+	if out.ProbeDaemonSIM == nil {
+		out.ProbeDaemonSIM = func(ctx context.Context, socketPath, port string) (gammu.SIMIdentity, error) {
+			return control.NewClient(socketPath, nil).ProbeSIM(ctx, port)
+		}
 	}
 	if out.TestMySQL == nil {
 		out.TestMySQL = defaultTestMySQL
@@ -196,6 +202,7 @@ type ScanOptions struct {
 	ICCIDATCmd  string
 	NumberATCmd string
 	SocketPath  string
+	LiveSIM     bool
 }
 
 // DiscoverLinuxSerialCandidates merges local TTYs, udev links and configured ports.
@@ -329,10 +336,19 @@ func ScanPorts(ctx context.Context, opts ScanOptions, deps Dependencies) ([]Scan
 			sp.Source = "daemon"
 			sp.ATResponsive = true
 			sp.IMEI = d.IMEI
-			sp.ICCID = d.ICCID
-			sp.PhoneNumber = d.PhoneNumber
+			if opts.LiveSIM {
+				live, err := deps.ProbeDaemonSIM(ctx, opts.SocketPath, d.Port)
+				if err != nil {
+					sp.ProbeError = fmt.Sprintf("守护进程实时读卡失败：%v", err)
+					sp.ATResponsive = false
+				} else {
+					sp.ICCID, sp.PhoneNumber = live.ICCID, live.PhoneNumber
+				}
+			} else {
+				sp.ICCID, sp.PhoneNumber = d.ICCID, d.PhoneNumber
+			}
 			sp.Model = d.NetName
-			if d.ICCID != "" || d.PhoneNumber != "" || d.NetName != "" {
+			if sp.ICCID != "" || sp.PhoneNumber != "" || (!opts.LiveSIM && d.NetName != "") {
 				sp.SIMState = "READY"
 			}
 			results = append(results, sp)
