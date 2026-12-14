@@ -116,8 +116,12 @@ func TestTelegramClientSetMyCommandsAndGetUpdates(t *testing.T) {
 	if err := client.SetMyCommands(context.Background(), DefaultBotCommands); err != nil {
 		t.Fatalf("SetMyCommands failed: %v", err)
 	}
-	if len(registered.Commands) != 5 || registered.Commands[0].Command != "status" || registered.Commands[2].Command != "send" || registered.Commands[3].Command != "alias" {
-		t.Fatalf("unexpected registered commands: %+v", registered.Commands)
+	var names []string
+	for _, cmd := range registered.Commands {
+		names = append(names, cmd.Command)
+	}
+	if strings.Join(names, ",") != "status,devices,send,alias,setcommand,help" {
+		t.Fatalf("unexpected registered commands: %v", names)
 	}
 
 	updates, err := client.GetUpdates(context.Background(), 1, 20)
@@ -126,6 +130,55 @@ func TestTelegramClientSetMyCommandsAndGetUpdates(t *testing.T) {
 	}
 	if !gotUpdates || len(updates) != 1 || updates[0].UpdateID != 10 || updates[0].Message.Text != "/status" {
 		t.Fatalf("unexpected updates: %+v", updates)
+	}
+}
+
+func TestSetCommandRefresh(t *testing.T) {
+	cfg := config.TelegramConfig{
+		BotToken: "BOTTOK", ChatIDs: []string{"-1001"}, AllowedUserIDs: []int64{42},
+		APIBaseURL: "https://api.telegram.test",
+	}
+	client, err := NewTelegramClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	var replies []sendMessageReq
+	client.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/botBOTTOK/setMyCommands":
+			calls++
+			var req setMyCommandsReq
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Commands) != len(DefaultBotCommands) {
+				t.Fatalf("unexpected menu request: %+v, %v", req, err)
+			}
+			if calls > 1 {
+				return jsonResponse(http.StatusTooManyRequests, `{"ok":false,"description":"rate limit"}`), nil
+			}
+		case "/botBOTTOK/sendMessage":
+			var reply sendMessageReq
+			if err := json.NewDecoder(r.Body).Decode(&reply); err != nil {
+				t.Fatal(err)
+			}
+			replies = append(replies, reply)
+		default:
+			t.Fatalf("unexpected endpoint: %s", r.URL.Path)
+		}
+		return jsonResponse(http.StatusOK, `{"ok":true,"result":true}`), nil
+	})
+	h := NewCommandHandler(cfg, client, nil, nil)
+	msg := &IncomingMessage{MessageID: 7, Chat: MessageChat{ID: -1001}, From: &MessageUser{ID: 77}, Text: "/setcommand@gammu_bot"}
+	h.HandleMessage(t.Context(), msg)
+	if calls != 0 || len(replies) != 0 {
+		t.Fatal("unauthorized user refreshed the menu")
+	}
+	msg.From.ID = 42
+	h.HandleMessage(t.Context(), msg)
+	msg.Text = "/setcommands"
+	h.HandleMessage(t.Context(), msg)
+	if calls != 2 || len(replies) != 2 || replies[0].ReplyToMessageID != 7 ||
+		!strings.Contains(replies[0].Text, "已刷新") || !strings.Contains(replies[1].Text, "刷新失败") {
+		t.Fatalf("refresh requests: %d, replies: %+v", calls, replies)
 	}
 }
 

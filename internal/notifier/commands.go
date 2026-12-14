@@ -25,6 +25,7 @@ var DefaultBotCommands = []BotCommand{
 	{Command: "devices", Description: "查看在线 SIM 卡别名、号码、ICCID 与挂载端口"},
 	{Command: "send", Description: "按 SIM 别名/号码/ICCID 发短信: /send <卡标识> <号码> <内容>"},
 	{Command: "alias", Description: "为 SIM 卡设置快捷发信别名: /alias <卡标识> <别名> [备注]"},
+	{Command: "setcommand", Description: "重新注册机器人的默认命令菜单"},
 	{Command: "help", Description: "查看机器人命令说明与使用示例"},
 }
 
@@ -48,7 +49,7 @@ type ServiceController interface {
 }
 
 // CommandHandler registers Bot commands via setMyCommands and long-polls getUpdates
-// to execute authorized /status, /devices, /send, and /help requests.
+// to execute authorized requests.
 type CommandHandler struct {
 	api            BotCommandAPI
 	ctrl           ServiceController
@@ -231,6 +232,13 @@ func (h *CommandHandler) HandleMessage(ctx context.Context, msg *IncomingMessage
 		h.handleSendCommand(ctx, chatID, userID, msg, rest)
 	case "alias":
 		h.handleAliasCommand(ctx, chatID, msg.MessageID, rest)
+	case "setcommand", "setcommands":
+		if err := h.api.SetMyCommands(ctx, DefaultBotCommands); err != nil {
+			h.logger.Warn("refresh Telegram bot commands failed", "error", err)
+			h.reply(ctx, chatID, msg.MessageID, "❌ 命令菜单刷新失败，请稍后重试或查看服务日志。")
+			return
+		}
+		h.reply(ctx, chatID, msg.MessageID, fmt.Sprintf("✅ 已刷新机器人默认菜单，共 %d 条命令。发送 /help 查看用法。", len(DefaultBotCommands)))
 	case "help", "start":
 		h.reply(ctx, chatID, msg.MessageID, h.buildHelpReply())
 	default:
@@ -517,6 +525,7 @@ func (h *CommandHandler) buildHelpReply() string {
 		"• /devices — 查看在线 SIM 卡别名、本机号、ICCID 与当前物理端口\n" +
 		"• <code>/send &lt;别名/号码/ICCID/尾号&gt; &lt;收件人&gt; &lt;内容&gt;</code> — 动态定位指定 SIM 卡发送短信（支持长短信与多行）\n" +
 		"• <code>/alias &lt;卡标识/端口&gt; &lt;新别名&gt; [备注]</code> — 为 SIM 卡绑定持久化快捷别名\n" +
+		"• /setcommand — 重新注册机器人的默认命令菜单\n" +
 		"• /help — 查看本帮助信息\n" +
 		"━━━━━━━━━━━━━━\n" +
 		"<b>发信示例：</b>\n" +

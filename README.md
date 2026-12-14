@@ -148,6 +148,7 @@ sudo journalctl -u gammu-smsd-go -f
 | `/devices` | 查看当前所有 SIM 卡的快捷别名、本机号、ICCID 与实际挂载的物理串口 | `/devices` |
 | `/send <卡标识> <号码> <内容>` | 支持按 **SIM 别名 / SIM ID / 本机号 / ICCID / 唯一尾号(>=4位) / 当前端口** 动态定位目标卡所在 TTY 发送短信（支持中文长短信与多行正文，发信前二次校验 ICCID 防串卡），并归档至 Gammu `sentitems` 表 | `/send yd1 +8613800138000 您好，测试短信` |
 | `/alias <卡标识/端口> <新别名> [备注]` | 为指定 SIM 卡动态绑定或修改快捷别名（持久化到 MySQL `telegram_sim_aliases` 表，重启及 TTY 顺序变化后依然生效） | `/alias /dev/ttyUSB0 yd1 移动主卡` |
+| `/setcommand` | 通过 `setMyCommands` 重新注册机器人的默认命令菜单，无需重启服务。也支持 `/setcommands` | `/setcommand` |
 | `/help` | 查看所有命令说明与发信示例 | `/help` |
 
 ### 权限与安全保护
