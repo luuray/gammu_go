@@ -143,9 +143,16 @@ func TestSetCommandRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 0
+	lookups := 0
 	var replies []sendMessageReq
 	client.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.URL.Path {
+		case "/botBOTTOK/getMe":
+			lookups++
+			if lookups == 1 || lookups == 3 {
+				return jsonResponse(http.StatusBadGateway, `{"ok":false}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"ok":true,"result":{"id":1,"username":"Gammu_Bot"}}`), nil
 		case "/botBOTTOK/setMyCommands":
 			calls++
 			var req setMyCommandsReq
@@ -167,16 +174,28 @@ func TestSetCommandRefresh(t *testing.T) {
 		return jsonResponse(http.StatusOK, `{"ok":true,"result":true}`), nil
 	})
 	h := NewCommandHandler(cfg, client, nil, nil)
+	now := time.Now()
+	h.now = func() time.Time { return now }
 	msg := &IncomingMessage{MessageID: 7, Chat: MessageChat{ID: -1001}, From: &MessageUser{ID: 77}, Text: "/setcommand@gammu_bot"}
 	h.HandleMessage(t.Context(), msg)
-	if calls != 0 || len(replies) != 0 {
+	if calls != 0 || len(replies) != 0 || lookups != 0 {
 		t.Fatal("unauthorized user refreshed the menu")
 	}
 	msg.From.ID = 42
+	for _, text := range []string{"/setcommand@gammu_bot", "/setcommand@other_bot", "/send@other_bot a 10086 test", "/alias@other_bot a b", "/setcommand@"} {
+		msg.Text = text
+		h.HandleMessage(t.Context(), msg)
+	}
+	if calls != 0 || len(replies) != 0 || lookups != 2 {
+		t.Fatalf("unknown or foreign target dispatched: %d calls, %d lookups, %+v", calls, lookups, replies)
+	}
+	msg.Text = "/setcommand@gammu_bot"
+	h.HandleMessage(t.Context(), msg)
+	now = now.Add(6 * time.Minute)
 	h.HandleMessage(t.Context(), msg)
 	msg.Text = "/setcommands"
 	h.HandleMessage(t.Context(), msg)
-	if calls != 2 || len(replies) != 2 || replies[0].ReplyToMessageID != 7 ||
+	if calls != 2 || lookups != 3 || len(replies) != 2 || replies[0].ReplyToMessageID != 7 ||
 		!strings.Contains(replies[0].Text, "已刷新") || !strings.Contains(replies[1].Text, "刷新失败") {
 		t.Fatalf("refresh requests: %d, replies: %+v", calls, replies)
 	}
@@ -199,6 +218,9 @@ func TestCommandHandlerAuthStatusDevicesAndSend(t *testing.T) {
 		t.Fatalf("NewTelegramClient: %v", err)
 	}
 	client.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/botBOTTOK/getMe" {
+			return jsonResponse(http.StatusOK, `{"ok":true,"result":{"id":1,"username":"gammu_bot"}}`), nil
+		}
 		if r.URL.Path == "/botBOTTOK/sendMessage" {
 			var req sendMessageReq
 			_ = json.NewDecoder(r.Body).Decode(&req)

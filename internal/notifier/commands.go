@@ -31,6 +31,7 @@ var DefaultBotCommands = []BotCommand{
 
 // BotCommandAPI abstracts the Telegram Bot endpoints needed by CommandHandler.
 type BotCommandAPI interface {
+	GetMe(ctx context.Context) (BotIdentity, error)
 	SetMyCommands(ctx context.Context, cmds []BotCommand) error
 	GetUpdates(ctx context.Context, offset int64, timeoutSec int) ([]Update, error)
 	SendReplyHTML(ctx context.Context, chatID string, replyToMessageID int64, htmlText string) error
@@ -59,6 +60,10 @@ type CommandHandler struct {
 	pollTimeoutSec int
 	sendTimeout    time.Duration
 	now            func() time.Time
+
+	identityMu sync.Mutex
+	username   string
+	validUntil time.Time
 
 	wg sync.WaitGroup
 }
@@ -222,7 +227,11 @@ func (h *CommandHandler) HandleMessage(ctx context.Context, msg *IncomingMessage
 		return
 	}
 
-	cmd, rest := parseCommandToken(rawText)
+	token, rest := parseCommandToken(rawText)
+	cmd, target, addressed := strings.Cut(token, "@")
+	if addressed && !h.matchesUsername(ctx, target) {
+		return
+	}
 	switch cmd {
 	case "status":
 		h.reply(ctx, chatID, msg.MessageID, h.buildStatusReply(ctx))
@@ -245,6 +254,26 @@ func (h *CommandHandler) HandleMessage(ctx context.Context, msg *IncomingMessage
 		h.reply(ctx, chatID, msg.MessageID,
 			fmt.Sprintf("❓ 未知命令 <code>/%s</code>，发送 /help 查看可用命令。", html.EscapeString(cmd)))
 	}
+}
+
+// Only addressed commands need a username lookup. Never dispatch a command
+// for an unknown target when getMe fails or the cached identity expires.
+func (h *CommandHandler) matchesUsername(ctx context.Context, target string) bool {
+	if target == "" {
+		return false
+	}
+	h.identityMu.Lock()
+	defer h.identityMu.Unlock()
+	if !h.now().Before(h.validUntil) {
+		me, err := h.api.GetMe(ctx)
+		if err != nil || me.Username == "" {
+			h.logger.Warn("cannot verify Telegram command target", "error", err)
+			return false
+		}
+		h.username = me.Username
+		h.validUntil = h.now().Add(5 * time.Minute)
+	}
+	return strings.EqualFold(target, h.username)
 }
 
 func (h *CommandHandler) isAuthorized(chatID string, userID int64) bool {
@@ -532,7 +561,7 @@ func (h *CommandHandler) buildHelpReply() string {
 		"<code>/send yd1 10086 CXLL</code>"
 }
 
-// parseCommandToken extracts the lowercase command name (stripping optional @botname)
+// parseCommandToken extracts the lowercase command token including optional @botname
 // and returns the raw remainder preserving whitespace and newlines.
 func parseCommandToken(raw string) (cmd string, rest string) {
 	trimmed := strings.TrimSpace(raw)
@@ -549,9 +578,6 @@ func parseCommandToken(raw string) (cmd string, rest string) {
 	} else {
 		token = trimmed[:idx]
 		rest = trimmed[idx:]
-	}
-	if at := strings.IndexByte(token, '@'); at >= 0 {
-		token = token[:at]
 	}
 	return strings.ToLower(token), rest
 }
