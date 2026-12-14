@@ -225,6 +225,7 @@ func main() {
 			ctrl,
 			logger.With("component", "tg_commands"),
 		)
+		cmdHandler.SetQuietHours(quiet)
 		cmdHandler.Start(ctx)
 	}
 

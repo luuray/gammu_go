@@ -25,6 +25,7 @@ var DefaultBotCommands = []BotCommand{
 	{Command: "devices", Description: "查看在线 SIM 卡别名、号码、ICCID 与挂载端口"},
 	{Command: "send", Description: "按 SIM 别名/号码/ICCID 发短信: /send <卡标识> <号码> <内容>"},
 	{Command: "alias", Description: "为 SIM 卡设置快捷发信别名: /alias <卡标识> <别名> [备注]"},
+	{Command: "dnd", Description: "管理免打扰时段、短信和系统通知策略，查看待推送数量"},
 	{Command: "setcommand", Description: "重新注册机器人的默认命令菜单"},
 	{Command: "help", Description: "查看机器人命令说明与使用示例"},
 }
@@ -60,6 +61,7 @@ type CommandHandler struct {
 	pollTimeoutSec int
 	sendTimeout    time.Duration
 	now            func() time.Time
+	quiet          *QuietHours
 
 	identityMu sync.Mutex
 	username   string
@@ -112,6 +114,9 @@ func NewCommandHandler(
 		now:            time.Now,
 	}
 }
+
+// SetQuietHours connects the same settings used by the dispatcher before Start.
+func (h *CommandHandler) SetQuietHours(q *QuietHours) { h.quiet = q }
 
 // Start begins asynchronous command menu registration and the getUpdates polling loop.
 func (h *CommandHandler) Start(ctx context.Context) {
@@ -241,6 +246,8 @@ func (h *CommandHandler) HandleMessage(ctx context.Context, msg *IncomingMessage
 		h.handleSendCommand(ctx, chatID, userID, msg, rest)
 	case "alias":
 		h.handleAliasCommand(ctx, chatID, msg.MessageID, rest)
+	case "dnd":
+		h.handleDND(ctx, chatID, msg.MessageID, rest)
 	case "setcommand", "setcommands":
 		if err := h.api.SetMyCommands(ctx, DefaultBotCommands); err != nil {
 			h.logger.Warn("refresh Telegram bot commands failed", "error", err)
@@ -555,6 +562,7 @@ func (h *CommandHandler) buildHelpReply() string {
 		"• <code>/send &lt;别名/号码/ICCID/尾号&gt; &lt;收件人&gt; &lt;内容&gt;</code> — 动态定位指定 SIM 卡发送短信（支持长短信与多行）\n" +
 		"• <code>/alias &lt;卡标识/端口&gt; &lt;新别名&gt; [备注]</code> — 为 SIM 卡绑定持久化快捷别名\n" +
 		"• /setcommand — 重新注册机器人的默认命令菜单\n" +
+		"• /dnd — 查看免打扰状态和积压数量，/dnd help 查看设置方法\n" +
 		"• /help — 查看本帮助信息\n" +
 		"━━━━━━━━━━━━━━\n" +
 		"<b>发信示例：</b>\n" +

@@ -120,7 +120,7 @@ func TestTelegramClientSetMyCommandsAndGetUpdates(t *testing.T) {
 	for _, cmd := range registered.Commands {
 		names = append(names, cmd.Command)
 	}
-	if strings.Join(names, ",") != "status,devices,send,alias,setcommand,help" {
+	if strings.Join(names, ",") != "status,devices,send,alias,dnd,setcommand,help" {
 		t.Fatalf("unexpected registered commands: %v", names)
 	}
 

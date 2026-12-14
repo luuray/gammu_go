@@ -189,3 +189,77 @@ func TestDigestChunkLimits(t *testing.T) {
 		t.Fatal("lost content while splitting")
 	}
 }
+
+func TestDNDCommands(t *testing.T) {
+	ctx := t.Context()
+	db := &quietDB{}
+	var replies, pushes []string
+	c := quietTestClient(t, func(req sendMessageReq) int {
+		if req.ReplyToMessageID == 7 {
+			replies = append(replies, req.Text)
+		} else {
+			pushes = append(pushes, req.Text)
+		}
+		return 200
+	})
+	now := time.Date(2026, 12, 14, 4, 0, 0, 0, time.UTC)
+	d := NewDispatcher(db, c, nil, 3, time.Second)
+	q, err := d.EnableQuietHours(config.DNDConfig{}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.now = func() time.Time { return now }
+	h := NewCommandHandler(config.TelegramConfig{ChatIDs: []string{"-1"}, AllowedUserIDs: []int64{42}}, c, nil, nil)
+	h.SetQuietHours(q)
+	msg := &IncomingMessage{MessageID: 7, Chat: MessageChat{ID: -1}, From: &MessageUser{ID: 13}, Text: "/dnd on"}
+	h.HandleMessage(ctx, msg)
+	if len(replies) != 0 || db.settings.Config != nil {
+		t.Fatal("unauthorized DND command accepted")
+	}
+	msg.From.ID = 42
+	check := func(cmd, want string) {
+		t.Helper()
+		msg.Text = "/dnd " + cmd
+		before := len(replies)
+		h.HandleMessage(ctx, msg)
+		if len(replies) != before+1 || !strings.Contains(replies[before], want) {
+			t.Fatalf("%s: want %q, got %v", cmd, want, replies[before:])
+		}
+	}
+	check("now 2h", "14:00:00")
+	if db.settings.Config != nil || !db.settings.Until.Equal(now.Add(2*time.Hour)) {
+		t.Fatalf("temporary DND pinned YAML or lost expiration: %+v", db.settings)
+	}
+	check("off", "定时未启用")
+	check("add 12:00 13:30", "2. 12:00")
+	check("on", "预计恢复：12-14 13:30:00")
+	check("system ignore", "系统：ignore")
+	db.tasks = []store.NotificationTask{{ID: 9, EventType: store.EventTypeDeviceAlert}}
+	d.drain(ctx)
+	if db.ignored != 1 || len(pushes) != 0 {
+		t.Fatal("ignore policy was not applied")
+	}
+	db.tasks = []store.NotificationTask{{ID: 10, EventType: store.EventTypeSMS, Content: "deferred SMS", ReceivingTime: now}}
+	d.drain(ctx)
+	check("", "待补推：短信 1 条")
+	check("flush", "已请求")
+	d.drain(ctx)
+	if !q.state.Load().active(now) || len(pushes) != 2 || !strings.Contains(pushes[0], "deferred SMS") {
+		t.Fatalf("flush did not deliver during DND: %v", pushes)
+	}
+	check("del 2", "当前不在免打扰时段")
+	check("timezone UTC", "时区：UTC")
+	check("sms silent", "短信：silent")
+	check("add 01:00 23:00", "不能覆盖全天")
+	check("sms unknown", "策略")
+	db.saveErr = errors.New("unavailable")
+	check("off", "无法保存")
+	if !q.state.Load().cfg.Enabled || len(q.state.Load().cfg.Periods) != 1 {
+		t.Fatal("failed update changed live settings")
+	}
+	db.saveErr = nil
+	check("reset", "config.yaml")
+	if db.settings.Config != nil || q.state.Load().cfg.SMS != "digest" || q.state.Load().active(now) {
+		t.Fatal("reset failed to restore YAML")
+	}
+}
