@@ -78,12 +78,19 @@ cp config.example.yaml config.yaml
 
 当多口 USB 猫池或 4G 模组运行期间发生 USB 掉线重枚举，`/dev/ttyUSB0` 可能变成 `/dev/ttyUSB1`。强烈建议按以下方式固定端口路径：
 
-1. **直接使用内核生成的持久化软链**：
+1. **使用 udev 生成的持久化软链**：
    ```bash
    ls -l /dev/serial/by-id/
    ls -l /dev/serial/by-path/
    ```
-   在 `config.yaml` 中将 `port` 设为 `/dev/serial/by-id/usb-...` 或 `/dev/serial/by-path/pci-...`。本服务会在每次轮询前追踪软链指向目标设备的 `(Dev, Ino)`，一旦 USB 重枚举会立即发现并无缝重连。
+   多台同型号设备没有独立序列号时，建议用 **`by-path`** 固定 USB 物理插口。更换插口或调整 Hub 层级后，路径可能改变。设备有唯一序列号且需要换插口时，可用 `by-id`。
+
+   运行 `gammu-smsd-go scan` 查看 TTY 与 `by-path` 的对应关系（`-json` 输出字段为 `by_path`）。在 `wizard` 中按编号选好串口后，输入 `by-path`；没有该软链的端口保留原配置，新端口使用 TTY 路径。也可直接将扫描得到的完整路径写入 `config.yaml`：
+   ```yaml
+   devices:
+     - port: "/dev/serial/by-path/pci-0000:00:14.0-usb-0:2:1.2-port0"
+   ```
+   服务每次轮询前都会检查软链目标的 `(Dev, Ino)`，发现设备重枚举后自动重连。
 
 2. **或编写 `udev` 规则**（`/etc/udev/rules.d/99-gsm-modems.rules`）：
    ```udev
