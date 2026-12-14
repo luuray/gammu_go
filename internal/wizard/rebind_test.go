@@ -28,6 +28,29 @@ func fakeRebindNode(path string) (worker.NodeIdentity, error) {
 	return worker.NodeIdentity{}, os.ErrNotExist
 }
 
+func TestLiveScanNeverFallsBackToCachedIdentity(t *testing.T) {
+	deps := Dependencies{
+		InspectNode: fakeRebindNode,
+		DiscoverCandidates: func([]string) []PortCandidate {
+			return []PortCandidate{{Port: "tty1", ByPath: "/dev/serial/by-path/left"}}
+		},
+		FetchDaemonDevices: func(context.Context, string) ([]control.DeviceDTO, error) {
+			return []control.DeviceDTO{{Port: "tty1", State: "online", ICCID: "8986000000000000001", PhoneNumber: "13800000000"}}, nil
+		},
+		ProbeDaemonSIM: func(context.Context, string, string) (gammu.SIMIdentity, error) {
+			return gammu.SIMIdentity{}, context.DeadlineExceeded
+		},
+		ProbePort: func(context.Context, string, string, string, string) (gammu.ATPortProbeInfo, error) {
+			t.Fatal("must not open a daemon-owned TTY")
+			return gammu.ATPortProbeInfo{}, nil
+		},
+	}
+	ports, _ := ScanPorts(t.Context(), ScanOptions{SocketPath: "mock", LiveSIM: true}, deps)
+	if len(ports) != 1 || ports[0].ATResponsive || ports[0].ICCID != "" || ports[0].PhoneNumber != "" || ports[0].ProbeError == "" {
+		t.Fatalf("failed live probe returned usable identity: %+v", ports)
+	}
+}
+
 func TestRebindSwapAndPhoneFallback(t *testing.T) {
 	const initial = `
 devices:
