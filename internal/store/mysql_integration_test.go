@@ -163,4 +163,42 @@ func TestMySQLIntegration(t *testing.T) {
 	if stats, err := st.GetQueueStats(ctx); err != nil || stats.Sent != 4 || stats.Pending != 0 {
 		t.Fatalf("queue after digest: %+v, %v", stats, err)
 	}
+
+	rec.SIMKey = "iccid:ignored"
+	_, ignored, err := st.SaveIncomingSMS(ctx, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordNotificationProgress(ctx, ignored, "A", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.IgnoreNotification(ctx, ignored); err != nil {
+		t.Fatal(err)
+	}
+	if receipts, err := st.ListSMSReceipts(ctx, rec.SIMKey); err != nil || len(receipts) != 2 {
+		t.Fatalf("ignore lost deduplication receipts: %v, %v", receipts, err)
+	}
+	for _, table := range []string{"telegram_notify_parts", "telegram_notify_delivery"} {
+		var count int
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table+" WHERE queue_id=?", ignored).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("orphaned %s rows: %d, %v", table, count, err)
+		}
+	}
+	rec.SIMKey = "iccid:failed"
+	_, failed, err := st.SaveIncomingSMS(ctx, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.HoldNotification(ctx, failed, "defer", at); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FinishHeld(ctx, failed, "delivery failed"); err != nil {
+		t.Fatal(err)
+	}
+	if stats, err := st.GetQueueStats(ctx); err != nil || stats.Failed != 1 || stats.Pending != 0 || stats.Sent != 4 {
+		t.Fatalf("queue after ignore and failure: %+v, %v", stats, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*), SUM(Processed='true') FROM inbox`).Scan(&total, &processed); err != nil || total != 8 || processed != 4 {
+		t.Fatalf("ignore and failure must keep unprocessed SMS: %d/%d, %v", processed, total, err)
+	}
 }

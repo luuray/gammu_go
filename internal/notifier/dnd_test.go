@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -191,6 +192,39 @@ func TestDigestChunkLimits(t *testing.T) {
 	if strings.Join(chunks, "") != strings.Repeat("📱&lt;&amp;", 5000) {
 		t.Fatal("lost content while splitting")
 	}
+}
+
+func TestDNDWakesAtExpiryWithoutNewTraffic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		db := &quietDB{}
+		db.settings.Until = time.Now().Add(2 * time.Minute)
+		db.tasks = []store.NotificationTask{{ID: 1, EventType: store.EventTypeSMS, ReceivingTime: time.Now(), Content: "night"}}
+		var deliveries int
+		c := quietTestClient(t, func(req sendMessageReq) int {
+			if !time.Now().Equal(db.settings.Until) {
+				t.Errorf("delivered at %v, expected %v", time.Now(), db.settings.Until)
+			}
+			if !strings.Contains(req.Text, "免打扰消息汇总") {
+				t.Errorf("expected digest, got %s", req.Text)
+			}
+			deliveries++
+			return 200
+		})
+		d := NewDispatcher(db, c, nil, 3, time.Hour)
+		if _, err := d.EnableQuietHours(config.DNDConfig{}, db, nil); err != nil {
+			t.Fatal(err)
+		}
+		d.Start(ctx)
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		cancel()
+		d.Wait()
+		if deliveries != 2 || len(db.held) != 0 {
+			t.Fatal("timer did not release digest for both chats")
+		}
+	})
 }
 
 func TestDNDCommands(t *testing.T) {
