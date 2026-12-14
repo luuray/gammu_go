@@ -63,6 +63,12 @@ func testATResponse(cmd string) string {
 		return "1.0\r\nOK"
 	case "AT+CGSN", "AT+GSN":
 		return "860000000000001\r\nOK"
+	case "AT+CIMI":
+		return "460000000000001\r\nOK"
+	case "AT+CSQ":
+		return "+CSQ: 22,99\r\nOK"
+	case "AT+CBC":
+		return "+CBC: 0,90,4200\r\nOK"
 	case "AT+CSCS=?":
 		return "+CSCS: (\"GSM\",\"IRA\",\"UCS2\")\r\nOK"
 	case "AT+CSCS?":
@@ -85,6 +91,9 @@ func testATResponse(cmd string) string {
 		return "+CMGR: 0,,24\r\n" + pdu + "\r\nOK"
 	}
 	switch {
+	case strings.HasPrefix(cmd, "AT+MODE="):
+		// The simulated EC25 does not implement proprietary mode switching.
+		return "ERROR"
 	case strings.HasPrefix(cmd, `AT+CPMS="ME"`), strings.HasSuffix(cmd, "?"):
 		return "ERROR"
 	case strings.HasPrefix(cmd, "AT+CPMS="):
@@ -111,6 +120,11 @@ func TestPollSMSPreservesCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer modem.Close()
+	// Match the daemon's initialization order before the first poll.
+	info, err := modem.ReadDeviceInfo()
+	if err != nil || info.ICCID != "89860000000000000001" || info.IMSI != "460000000000001" {
+		t.Fatalf("initial SIM identity: %+v, err=%v", info, err)
+	}
 	groups, err := modem.PollSMSGroups()
 	if err != nil || len(groups) != 2 {
 		t.Fatalf("expected two deliveries: %+v, err=%v", groups, err)
