@@ -307,30 +307,28 @@ GSM_Error gammu_go_poll_sms(GSM_StateMachine *s, gammu_sms_batch_t *out_batch) {
 
     gboolean start = TRUE;
     GSM_Error err = ERR_NONE;
+    /* GSM_GetNextSMS uses the previous Location/Folder as its input cursor,
+       including when we skip a draft or delivery report. */
+    GSM_MultiSMSMessage *cursor = calloc(1, sizeof(*cursor));
+    if (cursor == NULL) {
+        free(raw_list);
+        return ERR_MOREMEMORY;
+    }
 
     while (TRUE) {
-        GSM_MultiSMSMessage *sms = (GSM_MultiSMSMessage *)calloc(1, sizeof(GSM_MultiSMSMessage));
-        if (sms == NULL) {
-            err = ERR_MOREMEMORY;
-            break;
-        }
-
-        err = GSM_GetNextSMS(s, sms, start);
+        err = GSM_GetNextSMS(s, cursor, start);
         start = FALSE;
 
         if (err == ERR_EMPTY) {
-            free(sms);
             err = ERR_NONE;
             break;
         }
         if (err != ERR_NONE) {
-            free(sms);
             break;
         }
 
         /* Only collect incoming SMS_Deliver messages; skip drafts (SMS_Submit) and status reports. */
-        if (sms->Number <= 0 || sms->SMS[0].PDU != SMS_Deliver) {
-            free(sms);
+        if (cursor->Number <= 0 || cursor->SMS[0].PDU != SMS_Deliver) {
             continue;
         }
 
@@ -338,16 +336,22 @@ GSM_Error gammu_go_poll_sms(GSM_StateMachine *s, gammu_sms_batch_t *out_batch) {
             int new_cap = raw_cap * 2;
             GSM_MultiSMSMessage **grown = (GSM_MultiSMSMessage **)realloc(raw_list, (size_t)(new_cap + 1) * sizeof(GSM_MultiSMSMessage *));
             if (grown == NULL) {
-                free(sms);
                 err = ERR_MOREMEMORY;
                 break;
             }
             raw_list = grown;
             raw_cap = new_cap;
         }
+        GSM_MultiSMSMessage *sms = malloc(sizeof(*sms));
+        if (sms == NULL) {
+            err = ERR_MOREMEMORY;
+            break;
+        }
+        memcpy(sms, cursor, sizeof(*sms));
         raw_list[raw_count++] = sms;
         raw_list[raw_count] = NULL;
     }
+    free(cursor);
 
     if (err != ERR_NONE || raw_count == 0) {
         for (int i = 0; i < raw_count; i++) {
