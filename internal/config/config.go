@@ -127,6 +127,7 @@ type TelegramConfig struct {
 	CommandsEnabled     *bool         `yaml:"commands_enabled"`
 	CommandPollTimeout  time.Duration `yaml:"command_poll_timeout"`
 	AllowedUserIDs      []int64       `yaml:"allowed_user_ids"`
+	DND                 DNDConfig     `yaml:"dnd"`
 }
 
 // IsEnabled returns whether Telegram push notifications are enabled.
@@ -299,6 +300,7 @@ func (c *Config) ApplyDefaults() {
 		c.MySQL.InboxStorageMode = strings.ToLower(strings.TrimSpace(c.MySQL.InboxStorageMode))
 	}
 
+	c.Telegram.DND.ApplyDefaults()
 	if c.Telegram.Enabled == nil {
 		c.Telegram.Enabled = boolPtr(true)
 	}
@@ -419,6 +421,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("invalid mysql.inbox_storage_mode %q (expected %q or %q)", c.MySQL.InboxStorageMode, InboxModeMerged, InboxModeRawParts)
 	}
 
+	if _, err := c.Telegram.DND.Schedule(); err != nil {
+		return fmt.Errorf("telegram.dnd: %w", err)
+	}
 	if c.Telegram.IsEnabled() {
 		if c.Telegram.BotToken == "" {
 			return errors.New("telegram.bot_token is required when telegram.enabled is true")
