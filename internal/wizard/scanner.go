@@ -19,6 +19,7 @@ import (
 	"github.com/luuray/gammu_go/internal/gammu"
 	"github.com/luuray/gammu_go/internal/notifier"
 	"github.com/luuray/gammu_go/internal/store"
+	"github.com/luuray/gammu_go/internal/worker"
 )
 
 // IsWizardSubcommand reports whether arg invokes the interactive configuration wizard.
@@ -52,6 +53,7 @@ type Dependencies struct {
 	ProbePort          func(ctx context.Context, port, connection, iccidATCmd, numberATCmd string) (gammu.ATPortProbeInfo, error)
 	FetchDaemonDevices func(ctx context.Context, socketPath string) ([]control.DeviceDTO, error)
 	ProbeDaemonSIM     func(ctx context.Context, socketPath, port string) (gammu.SIMIdentity, error)
+	InspectNode        worker.NodeInspector
 	TestMySQL          func(ctx context.Context, cfg config.MySQLConfig) error
 	VerifyTelegram     func(ctx context.Context, cfg config.TelegramConfig) (notifier.BotIdentity, error)
 	FetchTelegramChats func(ctx context.Context, cfg config.TelegramConfig) ([]notifier.MessageChat, error)
@@ -68,6 +70,9 @@ func (d *Dependencies) withDefaults() Dependencies {
 	}
 	if out.DiscoverCandidates == nil {
 		out.DiscoverCandidates = DiscoverLinuxSerialCandidates
+	}
+	if out.InspectNode == nil {
+		out.InspectNode = worker.DefaultNodeInspector
 	}
 	if out.ProbePort == nil {
 		out.ProbePort = gammu.ProbeATPort
@@ -192,6 +197,7 @@ type ScannedPort struct {
 	DuplicateOf  string `json:"duplicate_of,omitempty"`
 	Recommended  bool   `json:"recommended"`
 	ProbeError   string `json:"probe_error,omitempty"`
+	node         worker.NodeIdentity
 }
 
 // ScanOptions configures TTY port discovery and AT probing.
@@ -332,12 +338,24 @@ func ScanPorts(ctx context.Context, opts ScanOptions, deps Dependencies) ([]Scan
 		}
 
 		canonKey := canonicalPortPath(cand.Port)
+		if opts.LiveSIM {
+			node, err := deps.InspectNode(cand.Port)
+			if err != nil {
+				sp.ProbeError = err.Error()
+				results = append(results, sp)
+				continue
+			}
+			sp.node = node
+		}
 		if d, ok := daemonByPort[canonKey]; ok && d.State == "online" {
 			sp.Source = "daemon"
 			sp.ATResponsive = true
 			sp.IMEI = d.IMEI
 			if opts.LiveSIM {
 				live, err := deps.ProbeDaemonSIM(ctx, opts.SocketPath, d.Port)
+				if current, statErr := deps.InspectNode(d.Port); err == nil && (statErr != nil || current != sp.node) {
+					err = fmt.Errorf("串口 %s 已发生变化，请重新扫描", d.Port)
+				}
 				if err != nil {
 					sp.ProbeError = fmt.Sprintf("守护进程实时读卡失败：%v", err)
 					sp.ATResponsive = false

@@ -433,17 +433,17 @@ func RunWizardCLI(
 
 	sockPath := control.DiscoverClientSocketPath(*sockFlag, targetPath)
 	var scanned []ScannedPort
+	var checks []bindingCheck
 	daemonRunning := false
 
 	// 4. TTY discovery & selection.
 	if mode == "rebind" {
 		opts := deviceScanOptions(cfg, *connFlag, sockPath)
-		var changed bool
-		changed, daemonRunning, err = runRebind(wizardCtx, p, stdout, cfg, opts, *formatFlag, deps)
+		checks, daemonRunning, err = runRebind(wizardCtx, p, stdout, cfg, opts, *formatFlag, deps)
 		if err != nil {
 			return handleWizardError(err, stderr)
 		}
-		if !changed {
+		if len(checks) == 0 {
 			fmt.Fprintln(stdout, "没有可更新的串口绑定，未写入配置。")
 			return 0
 		}
@@ -503,6 +503,11 @@ func RunWizardCLI(
 		return 0
 	}
 
+	if len(checks) > 0 {
+		if err := verifyBindings(checks, cfg.Devices, deps.InspectNode); err != nil {
+			return handleWizardError(err, stderr)
+		}
+	}
 	backupPath, err := config.WriteFileAtomic(targetPath, yamlBytes, true)
 	if err != nil {
 		fmt.Fprintf(stderr, "写入配置文件失败：%v\n", err)

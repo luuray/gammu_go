@@ -3,6 +3,7 @@ package wizard
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,7 +13,20 @@ import (
 	"github.com/luuray/gammu_go/internal/config"
 	"github.com/luuray/gammu_go/internal/control"
 	"github.com/luuray/gammu_go/internal/gammu"
+	"github.com/luuray/gammu_go/internal/worker"
 )
+
+func fakeRebindNode(path string) (worker.NodeIdentity, error) {
+	switch filepath.Base(path) {
+	case "tty1", "left":
+		return worker.NodeIdentity{Dev: 1, Ino: 1}, nil
+	case "tty2", "right":
+		return worker.NodeIdentity{Dev: 1, Ino: 2}, nil
+	case "tty3", "new":
+		return worker.NodeIdentity{Dev: 1, Ino: 3}, nil
+	}
+	return worker.NodeIdentity{}, os.ErrNotExist
+}
 
 func TestRebindSwapAndPhoneFallback(t *testing.T) {
 	const initial = `
@@ -32,6 +46,7 @@ telegram: {enabled: false}
 		t.Fatal(err)
 	}
 	deps := &Dependencies{
+		InspectNode: fakeRebindNode,
 		DiscoverCandidates: func([]string) []PortCandidate {
 			return []PortCandidate{
 				{Port: "tty2", ByPath: "/dev/serial/by-path/right"},
@@ -108,6 +123,12 @@ mysql: {dsn: smsd@/test}
 telegram: {enabled: false}
 `
 	deps := &Dependencies{
+		InspectNode: func(path string) (worker.NodeIdentity, error) {
+			if path == "/dev/serial/by-id/new" {
+				path = "tty1"
+			}
+			return fakeRebindNode(path)
+		},
 		DiscoverCandidates: func([]string) []PortCandidate {
 			return []PortCandidate{{Port: "tty1", ByPath: "/dev/serial/by-path/left", ByIDPath: "/dev/serial/by-id/new"}}
 		},
@@ -142,6 +163,60 @@ telegram: {enabled: false}
 	}
 	if cfg.Devices[0].Port != "/dev/serial/by-id/old" || cfg.Devices[1].Port != "/dev/serial/by-id/new" || cfg.SIMs[0].LastPort != cfg.Devices[1].Port {
 		t.Fatalf("unexpected legacy mapping: %+v %+v", cfg.Devices, cfg.SIMs)
+	}
+}
+
+func TestRebindRejectsLinkChangeAtConfirmation(t *testing.T) {
+	const initial = `
+devices: [{port: /dev/ttyUSB0}]
+sims: [{id: main, phone_number: "13900012345"}]
+mysql: {dsn: smsd@/test}
+telegram: {enabled: false}
+`
+	dir := t.TempDir()
+	path, link := filepath.Join(dir, "config.yaml"), filepath.Join(dir, "link")
+	tty, other := filepath.Join(dir, "tty1"), filepath.Join(dir, "tty2")
+	for name, data := range map[string]string{path: initial, tty: "", other: ""} {
+		if err := os.WriteFile(name, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(tty, link); err != nil {
+		t.Fatal(err)
+	}
+	deps := &Dependencies{
+		DiscoverCandidates: func([]string) []PortCandidate { return []PortCandidate{{Port: tty, ByPath: link}} },
+		FetchDaemonDevices: func(context.Context, string) ([]control.DeviceDTO, error) {
+			return nil, os.ErrNotExist
+		},
+		ProbePort: func(context.Context, string, string, string, string) (gammu.ATPortProbeInfo, error) {
+			return gammu.ATPortProbeInfo{ATResponsive: true, PhoneNumber: "13900012345"}, nil
+		},
+	}
+	r, w := io.Pipe()
+	defer r.Close()
+	defer w.Close()
+	var out lockedBuffer
+	var errOut bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- RunWizardCLI(t.Context(), []string{"-only", "rebind", "-config", path}, r, &out, &errOut, "test", deps)
+	}()
+	waitForSubstring(t, &out, "确认写入配置文件", 2*time.Second)
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(w, "y\n"); err != nil {
+		t.Fatal(err)
+	}
+	if code := <-done; code == 0 || !strings.Contains(errOut.String(), "重新扫描") {
+		t.Fatalf("expected changed link rejection: %d %s", code, errOut.String())
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != initial {
+		t.Fatalf("replaced config on changed link: %v", err)
 	}
 }
 

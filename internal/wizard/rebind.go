@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	"github.com/luuray/gammu_go/internal/config"
+	"github.com/luuray/gammu_go/internal/worker"
 )
 
 const (
@@ -140,19 +141,49 @@ func reservedPorts(sims []config.SIMProfileConfig) (map[string]bool, error) {
 	return reserved, nil
 }
 
-func runRebind(ctx context.Context, p *prompter, out io.Writer, cfg *config.Config, opts ScanOptions, format string, deps Dependencies) (changed, running bool, err error) {
+type bindingCheck struct {
+	port, link string
+	node       worker.NodeIdentity
+}
+
+// Recheck after the user confirms: a link may have moved, disappeared or
+// been recreated under the same name while the preview was on screen.
+func verifyBindings(checks []bindingCheck, devices []config.DeviceConfig, inspect worker.NodeInspector) error {
+	for _, check := range checks {
+		for _, path := range []string{check.port, check.link} {
+			node, err := inspect(path)
+			if err != nil || node != check.node {
+				return fmt.Errorf("串口 %s 已变更或断开，请重新扫描，未写入配置", path)
+			}
+		}
+	}
+	seen := make(map[worker.NodeIdentity]string)
+	for _, dev := range devices {
+		node, err := inspect(dev.Port)
+		if err != nil {
+			continue // Unmatched devices may already have been offline.
+		}
+		if other, exists := seen[node]; exists {
+			return fmt.Errorf("重绑定冲突：%s 和 %s 指向同一串口，未写入配置", other, dev.Port)
+		}
+		seen[node] = dev.Port
+	}
+	return nil
+}
+
+func runRebind(ctx context.Context, p *prompter, out io.Writer, cfg *config.Config, opts ScanOptions, format string, deps Dependencies) (checks []bindingCheck, running bool, err error) {
 	if format != "keep" && format != "by-path" && format != "by-id" {
-		return false, false, fmt.Errorf("重绑定格式应为 keep、by-path 或 by-id")
+		return nil, false, fmt.Errorf("重绑定格式应为 keep、by-path 或 by-id")
 	}
 	if err := cfg.Validate(); err != nil {
-		return false, false, err
+		return nil, false, err
 	}
 	if len(cfg.SIMs) == 0 {
-		return false, false, fmt.Errorf("请先在 sims 中配置 ICCID 或本机号码")
+		return nil, false, fmt.Errorf("请先在 sims 中配置 ICCID 或本机号码")
 	}
 	reserved, err := reservedPorts(cfg.SIMs)
 	if err != nil {
-		return false, false, err
+		return nil, false, err
 	}
 	knownICCIDs := make(map[string]bool)
 	for _, sim := range cfg.SIMs {
@@ -165,13 +196,14 @@ func runRebind(ctx context.Context, p *prompter, out io.Writer, cfg *config.Conf
 	opts.LiveSIM = true
 	ports, running := ScanPorts(ctx, opts, deps)
 	if ctx.Err() != nil || p.isAborted() {
-		return false, running, p.abortError()
+		return nil, running, p.abortError()
 	}
 	for _, port := range ports {
 		if port.Source == "daemon" && port.ProbeError != "" {
 			fmt.Fprintf(out, "%s：%s，已跳过该串口。\n", port.Port, port.ProbeError)
 		}
 	}
+	changed := false
 	devices, sims := slices.Clone(cfg.Devices), slices.Clone(cfg.SIMs)
 	for i, sim := range cfg.SIMs {
 		fmt.Fprintf(out, "\nSIM %s（ICCID %s，本机号码 %s）", dashVal(sim.ID), dashVal(sim.ICCID), dashVal(sim.PhoneNumber))
@@ -187,7 +219,7 @@ func runRebind(ctx context.Context, p *prompter, out io.Writer, cfg *config.Conf
 		fmt.Fprintf(out, "：按%s匹配到 %s\n", method, port.Port)
 		idx, err := rebindDevice(p, cfg, sim, reserved)
 		if err != nil {
-			return false, running, err
+			return nil, running, err
 		}
 		if idx < 0 {
 			continue
@@ -199,6 +231,7 @@ func runRebind(ctx context.Context, p *prompter, out io.Writer, cfg *config.Conf
 			continue
 		}
 		reserved[old] = true
+		checks = append(checks, bindingCheck{port: port.Port, link: link, node: port.node})
 		devices[idx].Port = link
 		sims[i].LastPort = link
 		changed = changed || old != link || sim.LastPort != link
@@ -206,19 +239,15 @@ func runRebind(ctx context.Context, p *prompter, out io.Writer, cfg *config.Conf
 	}
 
 	// Validate the final mapping, not intermediate states during a port swap.
-	seen := make(map[string]string)
-	for _, dev := range devices {
-		key := canonicalPortPath(dev.Port)
-		if other, exists := seen[key]; exists {
-			return false, running, fmt.Errorf("重绑定冲突：%s 和 %s 指向同一串口，未写入配置", other, dev.Port)
-		}
-		seen[key] = dev.Port
+	if !changed {
+		return nil, running, nil
 	}
-	if changed {
-		if _, err := reservedPorts(sims); err != nil {
-			return false, running, err
-		}
-		cfg.Devices, cfg.SIMs = devices, sims
+	if err := verifyBindings(checks, devices, deps.InspectNode); err != nil {
+		return nil, running, err
 	}
-	return changed, running, nil
+	if _, err := reservedPorts(sims); err != nil {
+		return nil, running, err
+	}
+	cfg.Devices, cfg.SIMs = devices, sims
+	return checks, running, nil
 }
