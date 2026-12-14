@@ -127,6 +127,20 @@ var migrationStatements = []string{
 		delivered_chunks INT UNSIGNED NOT NULL,
 		PRIMARY KEY (queue_id, chat_id)
 	) ENGINE=InnoDB`,
+
+	`CREATE TABLE IF NOT EXISTS telegram_dnd_settings (
+		id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+		settings TEXT NOT NULL
+	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+
+	`CREATE TABLE IF NOT EXISTS telegram_dnd_hold (
+		queue_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+		mode VARCHAR(12) NOT NULL,
+		held_at BIGINT NOT NULL,
+		batch_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+		summary MEDIUMTEXT NULL,
+		KEY idx_dnd_batch (batch_id)
+	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 }
 
 // AutoMigrate idempotently ensures Gammu-compatible tables, telegram_notify_queue, and

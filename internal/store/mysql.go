@@ -99,6 +99,10 @@ type NotificationTask struct {
 	PartInfo      string
 	RetryCount    int
 	Delivered     map[string]int // Number of acknowledged chunks by Telegram chat ID
+	HoldMode      string
+	HeldAt        int64 // Unix seconds, independent of MySQL session time zone
+	Summary       string
+	Silent        bool
 }
 
 // SIMAliasRecord persists a user-defined shortcut alias bound to a physical SIM card key.
@@ -886,17 +890,32 @@ func (s *MySQLStore) EnqueueDeviceAlert(ctx context.Context, alert DeviceAlertRe
 
 // FetchPendingNotifications retrieves due pending Telegram notification tasks ordered by ID.
 func (s *MySQLStore) FetchPendingNotifications(ctx context.Context, limit int) ([]NotificationTask, error) {
+	return s.fetchNotifications(ctx, limit, false)
+}
+
+func (s *MySQLStore) FetchHeldNotifications(ctx context.Context, limit int) ([]NotificationTask, error) {
+	return s.fetchNotifications(ctx, limit, true)
+}
+
+func (s *MySQLStore) fetchNotifications(ctx context.Context, limit int, held bool) ([]NotificationTask, error) {
 	if limit <= 0 {
 		limit = 20
 	}
 	// Limit queue rows before joining so the final task always has all its checkpoints.
-	const querySQL = `
+	// Exclude held rows before LIMIT so a full quiet batch cannot starve
+	// categories still allowed through. Only a digest leader is deliverable.
+	filter := "h.queue_id IS NULL"
+	if held {
+		filter = "(h.batch_id = 0 OR h.batch_id = n.id)"
+	}
+	querySQL := `
 SELECT q.*, d.chat_id, d.delivered_chunks
 FROM (
-	SELECT id, event_type, inbox_id, phone_id, device_label, device_port, sim_iccid, sim_number, sender_number, smsc_number, receiving_time, content, part_info, retry_count
-	FROM telegram_notify_queue
-	WHERE status = 'pending' AND next_retry_at <= NOW()
-	ORDER BY id ASC LIMIT ?
+	SELECT n.id, event_type, inbox_id, phone_id, device_label, device_port, sim_iccid, sim_number, sender_number, smsc_number, receiving_time, content, part_info, retry_count,
+	       COALESCE(h.mode,''), COALESCE(h.held_at,0), COALESCE(h.summary,'')
+	FROM telegram_notify_queue n LEFT JOIN telegram_dnd_hold h ON h.queue_id = n.id
+	WHERE status = 'pending' AND next_retry_at <= NOW() AND ` + filter + `
+	ORDER BY n.id ASC LIMIT ?
 ) q LEFT JOIN telegram_notify_delivery d ON d.queue_id = q.id
 ORDER BY q.id ASC`
 
@@ -928,6 +947,9 @@ ORDER BY q.id ASC`
 				&t.Content,
 				&t.PartInfo,
 				&t.RetryCount,
+				&t.HoldMode,
+				&t.HeldAt,
+				&t.Summary,
 				&chat,
 				&count,
 			); err != nil {

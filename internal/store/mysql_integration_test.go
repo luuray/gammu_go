@@ -113,4 +113,54 @@ func TestMySQLIntegration(t *testing.T) {
 	if receipts, err := st.ListSMSReceipts(ctx, rec.SIMKey); err != nil || len(receipts) != 0 {
 		t.Fatalf("receipts after delete: %v, err=%v", receipts, err)
 	}
+
+	override := DNDOverride{Config: &cfg.Telegram.DND, Until: at.Add(time.Hour)}
+	if err := st.SaveDND(ctx, override); err != nil {
+		t.Fatal(err)
+	}
+	if loaded, err := st.LoadDND(ctx); err != nil || loaded.Config == nil || !loaded.Until.Equal(override.Until) || loaded.Config.System != "digest" {
+		t.Fatalf("DND settings: %+v, %v", loaded, err)
+	}
+	if err := st.SaveDND(ctx, DNDOverride{}); err != nil {
+		t.Fatal(err)
+	}
+	_, smsID, err := st.SaveIncomingSMS(ctx, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alertID, err := st.EnqueueDeviceAlert(ctx, DeviceAlertRecord{AlertTime: at, Content: "offline"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []int64{smsID, alertID}
+	for _, id := range ids {
+		if err := st.HoldNotification(ctx, id, "digest", at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if tasks, err := st.FetchPendingNotifications(ctx, 1); err != nil || len(tasks) != 0 {
+		t.Fatalf("leaked held tasks: %+v err=%v", tasks, err)
+	}
+	if sms, system, err := st.DNDCounts(ctx); err != nil || sms != 1 || system != 1 {
+		t.Fatalf("held: %d/%d, %v", sms, system, err)
+	}
+	if err := st.FreezeDigest(ctx, ids, "summary"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordNotificationProgress(ctx, smsID, "A", 1); err != nil {
+		t.Fatal(err)
+	}
+	held, err := st.FetchHeldNotifications(ctx, 10)
+	if err != nil || len(held) != 1 || held[0].Summary != "summary" || held[0].Delivered["A"] != 1 || held[0].RetryCount != 0 {
+		t.Fatalf("resume digest: %+v, %v", held, err)
+	}
+	if err := st.FinishHeld(ctx, smsID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox WHERE Processed='true'`).Scan(&processed); err != nil || processed != 4 {
+		t.Fatalf("processed after digest: %d, %v", processed, err)
+	}
+	if stats, err := st.GetQueueStats(ctx); err != nil || stats.Sent != 4 || stats.Pending != 0 {
+		t.Fatalf("queue after digest: %+v, %v", stats, err)
+	}
 }
