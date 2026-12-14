@@ -142,6 +142,54 @@ func (m *mockModem) ReadDeviceInfo() (gammu.DeviceInfo, error) {
 	return m.info, nil
 }
 
+func (m *mockModem) ReadSIMIdentity(context.Context) (gammu.SIMIdentity, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return gammu.SIMIdentity{ICCID: m.info.ICCID, PhoneNumber: m.info.PhoneNumber}, nil
+}
+
+func TestSendChecksCancellationAndLiveSIM(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cancel bool
+		live   string
+	}{
+		{"canceled while queued", true, "89860000000000000001"},
+		{"hot swap without disconnect", false, "89860000000000000002"},
+		{"unreadable SIM", false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newMemStore()
+			w := NewDeviceWorker(config.DeviceConfig{Port: "mock"}, nil, st, nil, WorkerOptions{})
+			m := &mockModem{info: gammu.DeviceInfo{ICCID: tc.live}}
+			w.modem = m
+			w.lastInfo = gammu.DeviceInfo{ICCID: "89860000000000000001"}
+			w.status.State = StateOnline
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			res := make(chan error, 1)
+			go func() {
+				_, err := w.SendSMS(ctx, SendSMSRequest{ExpectedICCID: w.lastInfo.ICCID, Recipient: "123", Text: "test"})
+				res <- err
+			}()
+			job := <-w.sendCh
+			if tc.cancel {
+				cancel()
+				if err := <-res; !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancel: %v", err)
+				}
+			}
+			w.executeSendJob(t.Context(), job)
+			if !tc.cancel && <-res == nil {
+				t.Fatal("unverified SIM accepted")
+			}
+			if len(m.sentCalls) != 0 || len(st.sentSMS) != 0 {
+				t.Fatal("unexpected physical submission or archive")
+			}
+		})
+	}
+}
+
 func (m *mockModem) PollSMSGroups() ([]gammu.LinkedSMSGroup, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

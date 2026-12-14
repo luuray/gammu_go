@@ -48,10 +48,11 @@ type DeviceStatusSnapshot struct {
 
 // SendSMSRequest specifies an outbound SMS dispatched to a particular TTY DeviceWorker.
 type SendSMSRequest struct {
-	Recipient     string
-	Text          string
-	CreatorID     string
-	ExpectedICCID string // TOCTOU guard: abort if a different SIM card swapped onto this TTY while queued
+	Recipient      string
+	Text           string
+	CreatorID      string
+	ExpectedICCID  string // TOCTOU guard: abort if a different SIM card swapped onto this TTY while queued
+	ExpectedNumber string // Fallback for a modem that only reports its own number
 }
 
 // SendSMSOutcome reports the result of an outbound SMS transmission.
@@ -69,8 +70,10 @@ type SendSMSOutcome struct {
 }
 
 type workerSendJob struct {
-	req    SendSMSRequest
-	respCh chan workerSendResp
+	ctx     context.Context
+	req     SendSMSRequest
+	respCh  chan workerSendResp
+	started chan struct{}
 }
 
 type workerSendResp struct {
@@ -226,6 +229,9 @@ func (w *DeviceWorker) BootAttemptDone() <-chan struct{} {
 // SendSMS enqueues an outbound SMS to run serially on the worker's OS thread that owns
 // the libgammu GSM_StateMachine. Fails fast if the TTY device is currently offline.
 func (w *DeviceWorker) SendSMS(ctx context.Context, req SendSMSRequest) (SendSMSOutcome, error) {
+	if err := ctx.Err(); err != nil {
+		return SendSMSOutcome{}, err
+	}
 	snap := w.Snapshot()
 	if snap.State != StateOnline {
 		reason := snap.LastError
@@ -237,8 +243,10 @@ func (w *DeviceWorker) SendSMS(ctx context.Context, req SendSMSRequest) (SendSMS
 	}
 
 	job := workerSendJob{
-		req:    req,
-		respCh: make(chan workerSendResp, 1),
+		ctx:     ctx,
+		req:     req,
+		respCh:  make(chan workerSendResp, 1),
+		started: make(chan struct{}),
 	}
 
 	select {
@@ -249,6 +257,11 @@ func (w *DeviceWorker) SendSMS(ctx context.Context, req SendSMSRequest) (SendSMS
 
 	select {
 	case <-ctx.Done():
+		select {
+		case <-job.started:
+			return SendSMSOutcome{}, fmt.Errorf("已进入发送阶段，结果未确认，请勿直接重发: %w", ctx.Err())
+		default:
+		}
 		return SendSMSOutcome{}, ctx.Err()
 	case resp := <-job.respCh:
 		return resp.outcome, resp.err
@@ -461,6 +474,10 @@ func (w *DeviceWorker) drainQueuedSendJobs(reason string) {
 }
 
 func (w *DeviceWorker) executeSendJob(ctx context.Context, job workerSendJob) {
+	if err := job.ctx.Err(); err != nil {
+		job.respCh <- workerSendResp{err: err}
+		return
+	}
 	if w.modem == nil {
 		job.respCh <- workerSendResp{err: errors.New("串口当前未连接")}
 		return
@@ -473,12 +490,40 @@ func (w *DeviceWorker) executeSendJob(ctx context.Context, job workerSendJob) {
 	active := w.resolver.Resolve(w.cfg, lastInfo)
 	w.activeSIM = active
 
-	// TOCTOU protection: ensure the SIM card currently mounted on this TTY matches what Manager routed to.
-	if job.req.ExpectedICCID != "" && config.CanonicalICCID(active.ICCID) != config.CanonicalICCID(job.req.ExpectedICCID) {
-		job.respCh <- workerSendResp{
-			err: fmt.Errorf("串口 %s 上的 SIM 卡已发生变更（期望 ICCID:%s，当前 ICCID:%s），为防止串卡发送已中止，请重试",
-				w.cfg.Port, job.req.ExpectedICCID, fallbackDash(active.ICCID)),
+	// A SIM can change without a USB re-enumeration. Never use a profile's
+	// configured ICCID as evidence of what is physically inserted.
+	expectID := config.CanonicalICCID(job.req.ExpectedICCID)
+	expectNum := config.CanonicalPhoneDigits(job.req.ExpectedNumber)
+	if expectID != "" || expectNum != "" {
+		probeCtx, cancel := context.WithCancel(job.ctx)
+		stop := context.AfterFunc(ctx, cancel)
+		live, err := w.modem.ReadSIMIdentity(probeCtx)
+		stop()
+		cancel()
+		if err != nil {
+			job.respCh <- workerSendResp{err: fmt.Errorf("发信前读取 SIM 失败: %w", err)}
+			return
 		}
+		want, got := expectID, config.CanonicalICCID(live.ICCID)
+		if want == "" {
+			want, got = expectNum, config.CanonicalPhoneDigits(live.PhoneNumber)
+		}
+		if got == "" || got != want {
+			err := fmt.Errorf("串口 %s 上的 SIM 卡已变更或无法核实，已中止发送", w.cfg.Port)
+			job.respCh <- workerSendResp{err: err}
+			w.handleRuntimeDisconnect(ctx, err.Error())
+			return
+		}
+	}
+
+	// From this point the synchronous modem submission cannot be recalled.
+	close(job.started)
+	if err := job.ctx.Err(); err != nil {
+		job.respCh <- workerSendResp{err: err}
+		return
+	}
+	if err := ctx.Err(); err != nil {
+		job.respCh <- workerSendResp{err: err}
 		return
 	}
 

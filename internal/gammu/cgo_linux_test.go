@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -98,7 +99,13 @@ func testATResponse(cmd string) string {
 
 func TestPollSMSPreservesCursor(t *testing.T) {
 	master, path := testTTY(t)
-	go serveAT(master, testATResponse)
+	var swapped atomic.Bool
+	go serveAT(master, func(cmd string) string {
+		if swapped.Load() && cmd == "AT+ICCID" {
+			return "+ICCID: 89860000000000000002\r\nOK"
+		}
+		return testATResponse(cmd)
+	})
 	modem, err := NewFactory().Open(OpenOptions{Port: path, Connection: "at115200", Model: "at"})
 	if err != nil {
 		t.Fatal(err)
@@ -112,6 +119,11 @@ func TestPollSMSPreservesCursor(t *testing.T) {
 		if len(groups[i].Parts) != 1 || groups[i].Parts[0].Location != loc || groups[i].DecodedText != "hello" {
 			t.Fatalf("expected hello at slot %d, got %+v", loc, groups[i])
 		}
+	}
+	swapped.Store(true)
+	live, err := modem.ReadSIMIdentity(t.Context())
+	if err != nil || live.ICCID != "89860000000000000002" {
+		t.Fatalf("expected new SIM on the same open modem: %+v, err=%v", live, err)
 	}
 }
 

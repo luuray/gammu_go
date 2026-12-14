@@ -139,10 +139,7 @@ func ProbeATModem(exec ATExecutor, customICCIDCmd, customNumberCmd string) ATPor
 	return info
 }
 
-func probeSIMIdentityAfterHandshake(exec ATExecutor, customICCIDCmd, customNumberCmd string) SIMIdentity {
-	var ident SIMIdentity
-
-	// 1. Query SIM ICCID (serial number).
+func queryICCID(exec ATExecutor, customICCIDCmd string) string {
 	iccidCmds := make([]string, 0, len(defaultICCIDCommands)+1)
 	if custom := strings.TrimSpace(customICCIDCmd); custom != "" {
 		iccidCmds = append(iccidCmds, custom)
@@ -155,12 +152,14 @@ func probeSIMIdentityAfterHandshake(exec ATExecutor, customICCIDCmd, customNumbe
 			continue
 		}
 		if iccid := ParseICCIDResponse(resp); iccid != "" {
-			ident.ICCID = iccid
-			break
+			return iccid
 		}
 	}
+	return ""
+}
 
-	// 2. Query subscriber phone number (MSISDN).
+func probeSIMIdentityAfterHandshake(exec ATExecutor, customICCIDCmd, customNumberCmd string) SIMIdentity {
+	ident := SIMIdentity{ICCID: queryICCID(exec, customICCIDCmd)}
 	if custom := strings.TrimSpace(customNumberCmd); custom != "" {
 		if resp, err := exec.ExecAT(custom, 800*time.Millisecond); err == nil {
 			if num := ParsePhoneNumberResponse(resp, true); num != "" {

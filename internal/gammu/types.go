@@ -1,6 +1,7 @@
 package gammu
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -97,6 +98,8 @@ type SendSMSResult struct {
 // Modem abstracts a single libgammu GSM_StateMachine connection bound to one TTY port.
 type Modem interface {
 	ReadDeviceInfo() (DeviceInfo, error)
+	// ReadSIMIdentity must query the hardware, never the connection snapshot.
+	ReadSIMIdentity(ctx context.Context) (SIMIdentity, error)
 	PollSMSGroups() ([]LinkedSMSGroup, error)
 	DeleteSMSLocation(location int) error
 	SendSMS(recipient, text string, partTimeout time.Duration) (SendSMSResult, error)

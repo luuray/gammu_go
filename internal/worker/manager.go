@@ -236,10 +236,11 @@ func (m *Manager) SendSMS(ctx context.Context, selector, recipient, text, creato
 	}
 
 	return matched.worker.SendSMS(ctx, SendSMSRequest{
-		Recipient:     recipient,
-		Text:          text,
-		CreatorID:     creatorID,
-		ExpectedICCID: matched.snap.ICCID,
+		Recipient:      recipient,
+		Text:           text,
+		CreatorID:      creatorID,
+		ExpectedICCID:  matched.snap.ICCID,
+		ExpectedNumber: matched.snap.PhoneNumber,
 	})
 }
 

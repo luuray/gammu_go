@@ -121,8 +121,8 @@ func ProbeATPort(ctx context.Context, port, connection, iccidATCmd, numberATCmd 
 	return info, ctx.Err()
 }
 
-// Open probes SIM ICCID/PhoneNumber via AT commands (when using an AT connection),
-// releases the temporary serial fd cleanly, and then initializes libgammu's GSM_StateMachine.
+// Open obtains a verification descriptor before libgammu requests TIOCEXCL.
+// Both descriptors belong to the same worker and must never be used concurrently.
 func (f *LibGammuFactory) Open(opts OpenOptions) (Modem, error) {
 	InitGlobal()
 
@@ -137,11 +137,12 @@ func (f *LibGammuFactory) Open(opts OpenOptions) (Modem, error) {
 
 	// Phase 1: Best-effort AT probe for SIM ICCID & MSISDN before handing the TTY to libgammu.
 	var simIdent SIMIdentity
+	fd := C.int(-1)
 	if baud := ParseBaudFromConnection(opts.Connection); baud > 0 {
-		if fd := C.gammu_go_serial_open(cDevice, C.int(baud)); fd >= 0 {
+		fd = C.gammu_go_serial_open(cDevice, C.int(baud))
+		if fd >= 0 {
 			exec := &cgoSerialATExecutor{fd: fd, ctx: context.Background(), cancelFD: -1}
 			simIdent = ProbeSIMIdentity(exec, opts.ICCIDATCmd, opts.NumberATCmd)
-			C.gammu_go_serial_close(fd)
 		}
 	}
 
@@ -153,18 +154,51 @@ func (f *LibGammuFactory) Open(opts OpenOptions) (Modem, error) {
 	var sm *C.GSM_StateMachine
 	errCode := C.gammu_go_open(cDevice, cConn, cModel, debugFlag, &sm)
 	if errCode != C.ERR_NONE {
+		C.gammu_go_serial_close(fd)
 		return nil, wrapGammuError("open", errCode)
 	}
 
 	return &cgoModem{
 		sm:       sm,
 		simIdent: simIdent,
+		probeFD:  fd,
+		opts:     opts,
 	}, nil
 }
 
 type cgoModem struct {
 	sm       *C.GSM_StateMachine
 	simIdent SIMIdentity
+	probeFD  C.int
+	opts     OpenOptions
+}
+
+func (m *cgoModem) ReadSIMIdentity(ctx context.Context) (SIMIdentity, error) {
+	var live SIMIdentity
+	if m.sm == nil {
+		return live, errors.New("modem already closed")
+	}
+	if m.probeFD >= 0 {
+		exec, release, err := serialExecutor(ctx, m.probeFD)
+		if err != nil {
+			return live, err
+		}
+		defer release()
+		if m.simIdent.ICCID != "" {
+			live.ICCID = queryICCID(exec, m.opts.ICCIDATCmd)
+			return live, ctx.Err()
+		}
+		live = ProbeSIMIdentity(exec, m.opts.ICCIDATCmd, m.opts.NumberATCmd)
+	}
+	if live.PhoneNumber == "" && ctx.Err() == nil {
+		// MEM_ON fallback: use only the freshly read number, not m.simIdent.
+		var info C.gammu_device_info_t
+		if code := C.gammu_go_read_info(m.sm, &info); code != C.ERR_NONE {
+			return live, wrapGammuError("read_sim", code)
+		}
+		live.PhoneNumber = C.GoString(&info.phone_number[0])
+	}
+	return live, ctx.Err()
 }
 
 func (m *cgoModem) ReadDeviceInfo() (DeviceInfo, error) {
@@ -331,6 +365,8 @@ func (m *cgoModem) SendSMS(recipient, text string, partTimeout time.Duration) (S
 
 func (m *cgoModem) Close() error {
 	if m.sm != nil {
+		C.gammu_go_serial_close(m.probeFD)
+		m.probeFD = -1
 		C.gammu_go_close(m.sm)
 		m.sm = nil
 	}
