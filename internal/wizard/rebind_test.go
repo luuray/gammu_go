@@ -105,11 +105,13 @@ telegram: {enabled: false}
 		}
 		return out.String()
 	}
-	run("n\n")
+	if out := run("invalid\n2\nn\n"); !strings.Contains(out, "2) by-path") || !strings.Contains(out, "/dev/serial/by-id/old → /dev/serial/by-path/new") {
+		t.Fatalf("expected interactive by-path preview: %s", out)
+	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != initial {
 		t.Fatalf("cancel changed config: %v", err)
 	}
-	run("y\n")
+	run("\ny\n")
 	cfg, err := config.Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -123,7 +125,7 @@ telegram: {enabled: false}
 	if cfg.SIMs[0].ID != "B" || cfg.SIMs[0].LastPort != cfg.Devices[1].Port || cfg.SIMs[1].LastPort != cfg.Devices[0].Port {
 		t.Fatalf("lost SIM associations: %+v", cfg.SIMs)
 	}
-	if out := run(""); !strings.Contains(out, "未写入配置") {
+	if out := run("\n"); !strings.Contains(out, "未写入配置") {
 		t.Fatalf("expected second run to be a no-op: %s", out)
 	}
 	backups, err := filepath.Glob(path + ".bak.*")
@@ -132,6 +134,14 @@ telegram: {enabled: false}
 	}
 	if data, err := os.ReadFile(backups[0]); err != nil || string(data) != initial {
 		t.Fatalf("unexpected backup: %v", err)
+	}
+	run("by-path\ny\n")
+	cfg, err = config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Devices[2].Port != "/dev/serial/by-path/new" || cfg.SIMs[2].LastPort != cfg.Devices[2].Port {
+		t.Fatalf("by-path selection not saved: %+v %+v", cfg.Devices[2], cfg.SIMs[2])
 	}
 }
 
@@ -223,7 +233,7 @@ telegram: {enabled: false}
 	var errOut bytes.Buffer
 	done := make(chan int, 1)
 	go func() {
-		done <- RunWizardCLI(t.Context(), []string{"-only", "rebind", "-config", path}, r, &out, &errOut, "test", deps)
+		done <- RunWizardCLI(t.Context(), []string{"-only", "rebind", "-config", path, "-format", "keep"}, r, &out, &errOut, "test", deps)
 	}()
 	waitForSubstring(t, &out, "确认写入配置文件", 2*time.Second)
 	if err := os.Remove(link); err != nil {

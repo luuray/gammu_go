@@ -106,7 +106,9 @@ sudo gammu-smsd-go rebind -config /etc/gammu-smsd-go/config.yaml
 sudo gammu-smsd-go rebind -format by-path  # 或 -format by-id
 ```
 
-`rebind`（等价于 `wizard -only rebind`，向导选项 6）会重新扫描，优先按完整 ICCID 查找 SIM，缺少 ICCID 时按本机号码匹配。双方 ICCID 不一致时不会仅凭号码重绑。默认 `-format keep` 沿用每个设备原有的 `by-path` 或 `by-id` 格式，普通 TTY 优先转为 `by-path`，其次为 `by-id`。
+`rebind`（等价于 `wizard -only rebind`，向导选项 6）在扫描前提示选择重绑定方式。输入 **`2` 或 `by-path`** 按 USB 物理插口绑定，输入 `3` 或 `by-id` 按设备序列号绑定。直接回车选择 `keep`，沿用每个设备原有的软链接格式，普通 TTY 优先转为 `by-path`，其次为 `by-id`。指定 `-format` 可跳过此提示。
+
+扫描时优先按完整 ICCID 查找 SIM，缺少 ICCID 时按本机号码匹配。双方 ICCID 不一致时不会仅凭号码重绑。
 
 向导将 SIM 上次对应的 `devices[].port` 记在 `sims[].last_port`，仅用于重绑定。旧配置缺少该记录且有多张卡或多个串口时，请按提示选择每张卡原来的设备编号。原设备的轮询参数、标签等随该卡保留。
 

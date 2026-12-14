@@ -330,7 +330,7 @@ func RunWizardCLI(
 	fs.SetOutput(stderr)
 	cfgFlag := fs.String("config", "", "target config.yaml path")
 	onlyFlag := fs.String("only", "", "optional section filter: all | sims | devices | rebind | mysql | telegram")
-	formatFlag := fs.String("format", "keep", "serial rebind link format: keep | by-path | by-id")
+	formatFlag := fs.String("format", "", "serial rebind link format: keep | by-path | by-id (prompt if omitted)")
 	connFlag := fs.String("connection", "", "override per-device AT connection/baud (default: configured or at115200)")
 	sockFlag := fs.String("socket", "", "optional running daemon control socket path")
 	if err := fs.Parse(args); err != nil {

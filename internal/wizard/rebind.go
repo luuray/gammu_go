@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/luuray/gammu_go/internal/config"
 	"github.com/luuray/gammu_go/internal/worker"
@@ -231,10 +232,37 @@ func verifyBindings(checks []bindingCheck, devices []config.DeviceConfig, inspec
 	return nil
 }
 
-func runRebind(ctx context.Context, p *prompter, out io.Writer, cfg *config.Config, opts ScanOptions, format string, deps Dependencies) (checks []bindingCheck, running bool, err error) {
-	if format != "keep" && format != "by-path" && format != "by-id" {
-		return nil, false, fmt.Errorf("重绑定格式应为 keep、by-path 或 by-id")
+func selectRebindFormat(p *prompter, format string) (string, error) {
+	if format != "" {
+		switch format {
+		case "keep", "by-path", "by-id":
+			return format, nil
+		default:
+			return "", fmt.Errorf("重绑定格式应为 keep、by-path 或 by-id")
+		}
 	}
+	fmt.Fprintln(p.out, "请选择串口重绑定方式：")
+	fmt.Fprintln(p.out, "  1) keep     沿用原软链接格式，普通 TTY 优先转为 by-path")
+	fmt.Fprintln(p.out, "  2) by-path  按 USB 物理插口固定（/dev/serial/by-path/，适合同型号猫池）")
+	fmt.Fprintln(p.out, "  3) by-id    按设备序列号固定（/dev/serial/by-id/，需要唯一序列号）")
+	for {
+		choice, err := p.askLine("请输入编号或格式名称", "keep")
+		if err != nil {
+			return "", err
+		}
+		switch strings.ToLower(choice) {
+		case "1", "keep":
+			return "keep", nil
+		case "2", "by-path":
+			return "by-path", nil
+		case "3", "by-id":
+			return "by-id", nil
+		}
+		fmt.Fprintln(p.out, "请输入 1、2、3 或 keep、by-path、by-id。")
+	}
+}
+
+func runRebind(ctx context.Context, p *prompter, out io.Writer, cfg *config.Config, opts ScanOptions, format string, deps Dependencies) (checks []bindingCheck, running bool, err error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, false, err
 	}
@@ -245,6 +273,10 @@ func runRebind(ctx context.Context, p *prompter, out io.Writer, cfg *config.Conf
 	if err != nil {
 		return nil, false, err
 	}
+	format, err = selectRebindFormat(p, format)
+	if err != nil {
+		return nil, false, err
+	}
 	knownICCIDs := make(map[string]bool)
 	for _, sim := range cfg.SIMs {
 		if id := config.CanonicalICCID(sim.ICCID); id != "" {
@@ -252,7 +284,7 @@ func runRebind(ctx context.Context, p *prompter, out io.Writer, cfg *config.Conf
 		}
 	}
 
-	fmt.Fprintln(out, "正在扫描串口，按 ICCID / 本机号码重绑定 serial 软链接…")
+	fmt.Fprintf(out, "正在扫描串口，按 ICCID / 本机号码重绑定 serial 软链接（%s）…\n", format)
 	opts.LiveSIM = true
 	ports, running := ScanPorts(ctx, opts, deps)
 	if ctx.Err() != nil || p.isAborted() {
