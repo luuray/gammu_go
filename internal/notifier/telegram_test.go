@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -136,6 +137,36 @@ func TestTelegramClientRateLimit429(t *testing.T) {
 	}
 	if ra != 17*time.Second {
 		t.Fatalf("expected retry_after 17s, got %v", ra)
+	}
+}
+
+func TestBotErrorsDoNotExposeToken(t *testing.T) {
+	const token = "1234:TEST_SECRET"
+	c, err := NewTelegramClient(config.TelegramConfig{
+		APIBaseURL: "https://example.invalid", BotToken: token, ChatIDs: []string{"123"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("connection refused")
+	})
+	c.pollClient.Transport = c.httpClient.Transport
+	ctx := t.Context()
+	_, meErr := c.GetMe(ctx)
+	_, chatsErr := c.GetRecentChats(ctx)
+	_, pollErr := c.GetUpdates(ctx, 0, 1)
+	for _, err := range []error{meErr, chatsErr, pollErr, c.SetMyCommands(ctx, nil), c.SendReplyHTML(ctx, "123", 0, "test")} {
+		if err == nil || strings.Contains(err.Error(), token) || !strings.Contains(err.Error(), "connection refused") {
+			t.Fatalf("unexpected transport error: %v", err)
+		}
+	}
+	c.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return jsonResponse(429, `{"description":"1234%3ATEST_SECRET","parameters":{"retry_after":20}}`), nil
+	})
+	err = c.SendTask(ctx, store.NotificationTask{Content: "test"})
+	if d, ok := ExtractRetryAfter(err); !ok || d != 20*time.Second || strings.Contains(err.Error(), "TEST_SECRET") {
+		t.Fatalf("unsafe or missing retry information: %v", err)
 	}
 }
 

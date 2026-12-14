@@ -47,6 +47,34 @@ type TelegramClient struct {
 	chatIDs    []string
 }
 
+// net/http errors include the complete request URL, and proxies may echo it
+// in an API error. Strip the secret before an error can reach logs or MySQL.
+func (c *TelegramClient) redactError(out *error) {
+	if *out == nil || c.botToken == "" {
+		return
+	}
+	redact := func(s string) string {
+		s = strings.ReplaceAll(s, c.botToken, "[REDACTED]")
+		return strings.ReplaceAll(s, url.QueryEscape(c.botToken), "[REDACTED]")
+	}
+	var limited *RetryAfterError
+	if errors.As(*out, &limited) {
+		*out = &RetryAfterError{Duration: limited.Duration, Message: redact(limited.Message)}
+		return
+	}
+	if errors.Is(*out, context.Canceled) {
+		*out = context.Canceled
+		return
+	}
+	if errors.Is(*out, context.DeadlineExceeded) {
+		*out = context.DeadlineExceeded
+		return
+	}
+	if raw := (*out).Error(); redact(raw) != raw {
+		*out = errors.New(redact(raw))
+	}
+}
+
 // NewTelegramClient constructs a Telegram Bot API client with optional HTTP/SOCKS5 proxy support.
 func NewTelegramClient(cfg config.TelegramConfig) (*TelegramClient, error) {
 	transport := &http.Transport{
@@ -202,7 +230,8 @@ type getUpdatesResp struct {
 }
 
 // GetMe verifies the Bot token and returns the authenticated Bot identity.
-func (c *TelegramClient) GetMe(ctx context.Context) (BotIdentity, error) {
+func (c *TelegramClient) GetMe(ctx context.Context) (_ BotIdentity, err error) {
+	defer c.redactError(&err)
 	endpoint := fmt.Sprintf("%s/bot%s/getMe", c.apiBaseURL, c.botToken)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -235,7 +264,8 @@ func (c *TelegramClient) GetMe(ctx context.Context) (BotIdentity, error) {
 
 // GetRecentChats performs a short non-blocking getUpdates call (timeout=0) to discover
 // recent private/group chats that have interacted with this Bot (used by config wizard).
-func (c *TelegramClient) GetRecentChats(ctx context.Context) ([]MessageChat, error) {
+func (c *TelegramClient) GetRecentChats(ctx context.Context) (_ []MessageChat, err error) {
+	defer c.redactError(&err)
 	bodyBytes, err := json.Marshal(getUpdatesReq{
 		Offset:         -20,
 		Timeout:        0,
@@ -310,7 +340,8 @@ func (c *TelegramClient) GetRecentChats(ctx context.Context) ([]MessageChat, err
 }
 
 // SetMyCommands registers the Bot's command menu with Telegram.
-func (c *TelegramClient) SetMyCommands(ctx context.Context, cmds []BotCommand) error {
+func (c *TelegramClient) SetMyCommands(ctx context.Context, cmds []BotCommand) (err error) {
+	defer c.redactError(&err)
 	bodyBytes, err := json.Marshal(setMyCommandsReq{Commands: cmds})
 	if err != nil {
 		return fmt.Errorf("marshal setMyCommands payload: %w", err)
@@ -346,7 +377,8 @@ func (c *TelegramClient) SetMyCommands(ctx context.Context, cmds []BotCommand) e
 }
 
 // GetUpdates long-polls Telegram for incoming message updates starting at offset.
-func (c *TelegramClient) GetUpdates(ctx context.Context, offset int64, timeoutSec int) ([]Update, error) {
+func (c *TelegramClient) GetUpdates(ctx context.Context, offset int64, timeoutSec int) (_ []Update, err error) {
+	defer c.redactError(&err)
 	if timeoutSec <= 0 {
 		timeoutSec = 25
 	}
@@ -410,7 +442,8 @@ func (c *TelegramClient) sendMessage(ctx context.Context, chatID, text string) e
 	return c.sendMessageWithReply(ctx, chatID, 0, text)
 }
 
-func (c *TelegramClient) sendMessageWithReply(ctx context.Context, chatID string, replyToMessageID int64, text string) error {
+func (c *TelegramClient) sendMessageWithReply(ctx context.Context, chatID string, replyToMessageID int64, text string) (err error) {
+	defer c.redactError(&err)
 	payload := sendMessageReq{
 		ChatID:                chatID,
 		Text:                  text,

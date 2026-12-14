@@ -1173,10 +1173,17 @@ func runMySQLStep(ctx context.Context, p *prompter, out io.Writer, cfg *config.C
 			if config.IsPlaceholderDSN(defDSN) {
 				defDSN = ""
 			}
+			prompt := "MySQL DSN"
+			if defDSN != "" {
+				prompt += " (留空保留当前连接串)"
+			}
 			for {
-				rawDSN, err := p.askLine("MySQL DSN", defDSN)
+				rawDSN, err := p.askLine(prompt, "")
 				if err != nil {
 					return err
+				}
+				if rawDSN == "" {
+					rawDSN = defDSN
 				}
 				if strings.TrimSpace(rawDSN) == "" {
 					fmt.Fprintln(out, "DSN 不能为空。")
