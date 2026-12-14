@@ -21,6 +21,7 @@ import (
 const (
 	EventTypeSMS         = "sms"
 	EventTypeDeviceAlert = "device_alert"
+	EventTypeDBAlert     = "database_alert"
 
 	NotifyStatusPending = "pending"
 	NotifyStatusSent    = "sent"
@@ -103,6 +104,7 @@ type NotificationTask struct {
 	HeldAt        int64 // Unix seconds, independent of MySQL session time zone
 	Summary       string
 	Silent        bool
+	Force         bool // Explicit /dnd flush, for this delivery attempt only.
 }
 
 // SIMAliasRecord persists a user-defined shortcut alias bound to a physical SIM card key.

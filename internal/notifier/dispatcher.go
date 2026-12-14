@@ -2,6 +2,7 @@ package notifier
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -32,6 +33,7 @@ type Dispatcher struct {
 	retryScanInterval time.Duration
 	baseBackoff       time.Duration
 	maxBackoff        time.Duration
+	quiet             *QuietHours
 
 	wakeCh chan struct{}
 	wg     sync.WaitGroup
@@ -88,25 +90,37 @@ func (d *Dispatcher) Trigger() {
 func (d *Dispatcher) run(ctx context.Context) {
 	defer d.wg.Done()
 
-	// Drain any pending messages persisted before restart immediately on startup.
-	d.drain(ctx)
-
-	ticker := time.NewTicker(d.retryScanInterval)
-	defer ticker.Stop()
-
 	for {
+		d.drain(ctx)
+		delay := d.retryScanInterval
+		if q := d.quiet; q != nil {
+			now, state := q.now(), q.state.Load()
+			if end := state.schedule.End(now, state.cfg.Enabled, state.until); !end.IsZero() {
+				delay = min(delay, end.Sub(now))
+			}
+		}
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
 		case <-d.wakeCh:
-			d.drain(ctx)
-		case <-ticker.C:
-			d.drain(ctx)
+			timer.Stop()
+		case <-timer.C:
 		}
 	}
 }
 
 func (d *Dispatcher) drain(ctx context.Context) {
+	force := false
+	if q := d.quiet; q != nil {
+		force = q.flush.Swap(false)
+		d.drainAlerts(ctx, force)
+		if err := q.Load(ctx); err != nil {
+			d.logger.Error("load Telegram quiet hours failed", "error", err)
+			return
+		}
+	}
 	for {
 		if ctx.Err() != nil {
 			return
@@ -119,23 +133,42 @@ func (d *Dispatcher) drain(ctx context.Context) {
 			return
 		}
 		if len(tasks) == 0 {
-			return
+			break
 		}
 
 		for _, task := range tasks {
 			if ctx.Err() != nil {
 				return
 			}
-			d.processOne(ctx, task)
+			if d.quiet != nil {
+				send, err := d.quiet.classify(ctx, &task)
+				if err != nil {
+					d.logger.Error("apply quiet hours failed", "queue_id", task.ID, "error", err)
+					return
+				}
+				if !send {
+					continue
+				}
+			}
+			if !d.processOne(ctx, task, false) {
+				return
+			}
 		}
 
 		if len(tasks) < defaultFetchBatchSize {
-			return
+			break
+		}
+	}
+	if d.quiet != nil {
+		if err := d.drainHeld(ctx, force); err != nil && ctx.Err() == nil {
+			d.logger.Error("release quiet hours notifications failed", "error", err)
 		}
 	}
 }
 
-func (d *Dispatcher) processOne(ctx context.Context, task store.NotificationTask) {
+// Return false when the row may still be due, to avoid spinning on a full batch.
+func (d *Dispatcher) processOne(ctx context.Context, task store.NotificationTask, force bool) bool {
+	task.Force = force
 	err := d.sender.SendTask(ctx, task, func(chatID string, delivered int) error {
 		// Even if shutdown races an acknowledgement, try to retain that progress.
 		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -143,9 +176,15 @@ func (d *Dispatcher) processOne(ctx context.Context, task store.NotificationTask
 		return d.store.RecordNotificationProgress(saveCtx, task.ID, chatID, delivered)
 	})
 	if err == nil {
-		if markErr := d.store.MarkNotificationSent(ctx, task.ID, task.InboxID); markErr != nil {
+		var markErr error
+		if task.HoldMode != "" {
+			markErr = d.quiet.store.FinishHeld(ctx, task.ID, "")
+		} else {
+			markErr = d.store.MarkNotificationSent(ctx, task.ID, task.InboxID)
+		}
+		if markErr != nil {
 			d.logger.Error("mark telegram notification sent failed", "queue_id", task.ID, "error", markErr)
-			return
+			return false
 		}
 		d.logger.Info("telegram notification delivered",
 			"queue_id", task.ID,
@@ -153,12 +192,12 @@ func (d *Dispatcher) processOne(ctx context.Context, task store.NotificationTask
 			"phone_id", task.PhoneID,
 			"inbox_id", task.InboxID,
 		)
-		return
+		return true
 	}
 
 	// If daemon is shutting down, leave task pending for next startup.
-	if ctx.Err() != nil {
-		return
+	if ctx.Err() != nil || errors.Is(err, errQuiet) {
+		return false
 	}
 
 	nextAttempt := task.RetryCount + 1
@@ -166,9 +205,15 @@ func (d *Dispatcher) processOne(ctx context.Context, task store.NotificationTask
 	backoff := d.computeBackoff(task.RetryCount, err)
 	nextRetryAt := time.Now().Add(backoff)
 
-	if markErr := d.store.MarkNotificationRetry(ctx, task.ID, nextRetryAt, err.Error(), markFailed); markErr != nil {
+	var markErr error
+	if markFailed && task.HoldMode != "" {
+		markErr = d.quiet.store.FinishHeld(ctx, task.ID, err.Error())
+	} else {
+		markErr = d.store.MarkNotificationRetry(ctx, task.ID, nextRetryAt, err.Error(), markFailed)
+	}
+	if markErr != nil {
 		d.logger.Error("update telegram retry state failed", "queue_id", task.ID, "error", markErr)
-		return
+		return false
 	}
 
 	if markFailed {
@@ -185,6 +230,7 @@ func (d *Dispatcher) processOne(ctx context.Context, task store.NotificationTask
 			"error", err,
 		)
 	}
+	return true
 }
 
 func (d *Dispatcher) computeBackoff(retryCount int, sendErr error) time.Duration {

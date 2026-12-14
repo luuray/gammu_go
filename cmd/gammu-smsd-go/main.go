@@ -4,7 +4,6 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"html"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -109,6 +108,7 @@ func main() {
 	}
 
 	var disp *notifier.Dispatcher
+	var quiet *notifier.QuietHours
 	var tgClient *notifier.TelegramClient
 	var triggerFn func()
 	if cfg.Telegram.IsEnabled() {
@@ -124,6 +124,16 @@ func main() {
 			cfg.Telegram.MaxRetries,
 			cfg.Telegram.RetryScanInterval,
 		)
+		quiet, err = disp.EnableQuietHours(cfg.Telegram.DND, st)
+		if err != nil {
+			logger.Error("initialize Telegram quiet hours failed", "error", err)
+			os.Exit(1)
+		}
+		if st.DBHealth().Online {
+			if err := quiet.Load(ctx); err != nil {
+				logger.Warn("load quiet hours failed; dispatcher will retry", "error", err)
+			}
+		}
 		disp.Start(ctx)
 		triggerFn = disp.Trigger
 	}
@@ -169,20 +179,15 @@ func main() {
 				lastDBDownAlert = time.Now()
 				dbAlertMu.Unlock()
 			}
-			var msgHTML string
+			var message string
 			if online {
-				msgHTML = "<b>🟢 MySQL 数据库连接已恢复</b>\n━━━━━━━━━━━━━━\n后台已自动刷新连接池并同步表结构，离线期间滞留在 SIM 卡的新短信与队列将自动补推。"
+				message = "🟢 MySQL 数据库连接已恢复\n后台已自动刷新连接池并同步表结构，离线期间滞留在 SIM 卡的新短信与队列将自动补推。"
 			} else {
-				msgHTML = fmt.Sprintf("<b>🔴 MySQL 数据库连接已断开</b>\n━━━━━━━━━━━━━━\n后台正在持续自动重连；断连期间收到的新短信会安全保留在 SIM 卡内不删除，待恢复后自动补入库。\n原因：<code>%s</code>",
-					html.EscapeString(reason))
+				message = "🔴 MySQL 数据库连接已断开\n后台正在持续自动重连；断连期间收到的新短信会安全保留在 SIM 卡内不删除，待恢复后自动补入库。\n原因：" + reason
 			}
 			alertCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			for _, chatID := range cfg.Telegram.ChatIDs {
-				if sendErr := tgClient.SendReplyHTML(alertCtx, chatID, 0, msgHTML); sendErr != nil {
-					logger.Warn("send direct Telegram MySQL alert failed", "chat_id", chatID, "error", sendErr)
-				}
-			}
+			disp.DatabaseAlert(alertCtx, message)
 		},
 	)
 	st.StartMonitor(ctx)

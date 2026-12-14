@@ -22,6 +22,8 @@ import (
 
 const maxTelegramRunes = 4000
 
+var errQuiet = errors.New("delivery suspended for quiet hours")
+
 // RetryAfterError indicates Telegram rate-limited the request (HTTP 429)
 // and specified how long to wait before retrying.
 type RetryAfterError struct {
@@ -45,6 +47,7 @@ type TelegramClient struct {
 	apiBaseURL string
 	botToken   string
 	chatIDs    []string
+	quiet      *QuietHours
 }
 
 // net/http errors include the complete request URL, and proxies may echo it
@@ -152,7 +155,20 @@ func (c *TelegramClient) SendTask(ctx context.Context, task store.NotificationTa
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := c.sendMessage(ctx, chatID, chunks[i]); err != nil {
+			silent := task.Silent
+			if c.quiet != nil && !task.Force {
+				state, now := c.quiet.state.Load(), c.quiet.now()
+				if task.HoldMode != "" && state.active(now) {
+					return errQuiet
+				}
+				switch state.policy(now, task.EventType) {
+				case config.DNDDigest, config.DNDDefer, config.DNDIgnore:
+					return errQuiet
+				case config.DNDSilent:
+					silent = true
+				}
+			}
+			if err := c.sendMessageWithReply(ctx, chatID, 0, chunks[i], silent); err != nil {
 				failures = append(failures, fmt.Errorf("chat %s chunk %d: %w", chatID, i+1, err))
 				break
 			}
@@ -172,6 +188,7 @@ type sendMessageReq struct {
 	Text                  string `json:"text"`
 	ParseMode             string `json:"parse_mode"`
 	DisableWebPagePreview bool   `json:"disable_web_page_preview"`
+	DisableNotification   bool   `json:"disable_notification,omitempty"`
 	ReplyToMessageID      int64  `json:"reply_to_message_id,omitempty"`
 }
 
@@ -445,24 +462,21 @@ func (c *TelegramClient) SendReplyHTML(ctx context.Context, chatID string, reply
 		if i == 0 {
 			replyID = replyToMessageID
 		}
-		if err := c.sendMessageWithReply(ctx, chatID, replyID, chunk); err != nil {
+		if err := c.sendMessageWithReply(ctx, chatID, replyID, chunk, false); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (c *TelegramClient) sendMessage(ctx context.Context, chatID, text string) error {
-	return c.sendMessageWithReply(ctx, chatID, 0, text)
-}
-
-func (c *TelegramClient) sendMessageWithReply(ctx context.Context, chatID string, replyToMessageID int64, text string) (err error) {
+func (c *TelegramClient) sendMessageWithReply(ctx context.Context, chatID string, replyToMessageID int64, text string, silent bool) (err error) {
 	defer c.redactError(&err)
 	payload := sendMessageReq{
 		ChatID:                chatID,
 		Text:                  text,
 		ParseMode:             "HTML",
 		DisableWebPagePreview: true,
+		DisableNotification:   silent,
 		ReplyToMessageID:      replyToMessageID,
 	}
 	bodyBytes, err := json.Marshal(payload)
@@ -516,6 +530,17 @@ func (c *TelegramClient) sendMessageWithReply(ctx context.Context, chatID string
 // formatTaskChunks formats an SMS or device alert into one or more Telegram HTML messages,
 // ensuring all dynamic fields are HTML-escaped and each chunk stays below Telegram's 4096-rune cap.
 func formatTaskChunks(task store.NotificationTask) []string {
+	if task.Summary != "" || task.EventType == store.EventTypeDBAlert {
+		body := task.Summary
+		if body == "" {
+			body = task.Content
+		}
+		chunks := splitRunesForHTML(body, maxTelegramRunes)
+		for i := range chunks {
+			chunks[i] = html.EscapeString(chunks[i])
+		}
+		return chunks
+	}
 	timeStr := task.ReceivingTime.Format("2006-01-02 15:04:05")
 
 	var header strings.Builder
