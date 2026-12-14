@@ -279,8 +279,6 @@ func (m *cgoModem) PollSMSGroups() ([]LinkedSMSGroup, error) {
 						0,
 						time.Local,
 					)
-				} else {
-					recvTime = time.Now()
 				}
 
 				part := RawSMSPart{

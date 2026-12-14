@@ -24,6 +24,7 @@ type memStore struct {
 	onlineCalls  map[string]int
 	offlineCalls map[string]int
 	failNextSave atomic.Bool
+	receipts     map[string]map[store.PartKey]bool
 }
 
 func newMemStore() *memStore {
@@ -31,6 +32,7 @@ func newMemStore() *memStore {
 		simAliases:   make(map[string]store.SIMAliasRecord),
 		onlineCalls:  make(map[string]int),
 		offlineCalls: make(map[string]int),
+		receipts:     make(map[string]map[store.PartKey]bool),
 	}
 }
 
@@ -62,9 +64,34 @@ func (m *memStore) SaveIncomingSMS(_ context.Context, rec store.IncomingSMSRecor
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.receipts[rec.SIMKey] == nil {
+		m.receipts[rec.SIMKey] = make(map[store.PartKey]bool)
+	}
+	for _, key := range rec.PartKeys {
+		m.receipts[rec.SIMKey][key] = true
+	}
 	m.savedSMS = append(m.savedSMS, rec)
 	id := int64(len(m.savedSMS))
 	return id, id * 10, nil
+}
+
+func (m *memStore) ListSMSReceipts(_ context.Context, source string) (map[store.PartKey]bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	copy := make(map[store.PartKey]bool)
+	for k := range m.receipts[source] {
+		copy[k] = true
+	}
+	return copy, nil
+}
+
+func (m *memStore) ForgetSMSReceipts(_ context.Context, source string, keys []store.PartKey) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range keys {
+		delete(m.receipts[source], k)
+	}
+	return nil
 }
 
 func (m *memStore) RecordSentSMS(_ context.Context, rec store.SentSMSRecord) error {
@@ -227,6 +254,51 @@ func (m *mockModem) Close() error {
 	defer m.mu.Unlock()
 	m.closed = true
 	return nil
+}
+
+func TestRetainedPartsSurviveRestartAndSlotReuse(t *testing.T) {
+	ctx := t.Context()
+	st := newMemStore()
+	keep := false
+	cfg := config.DeviceConfig{Port: "mock", DeleteAfterStore: &keep, MultipartTimeout: time.Second}
+	now := time.Now()
+	modem := &mockModem{groups: []gammu.LinkedSMSGroup{{Parts: []gammu.RawSMSPart{
+		{Location: 1, HasUDH: true, PartNumber: 1, AllParts: 2, Text: "A"},
+		{Location: 2, HasUDH: true, PartNumber: 2, AllParts: 2, Text: "B"},
+	}}}}
+	newWorker := func() *DeviceWorker {
+		w := NewDeviceWorker(cfg, nil, st, nil, WorkerOptions{
+			NowFunc: func() time.Time { return now }, EnqueueSMSPush: true,
+		})
+		w.modem = modem
+		w.receiptSource = "iccid:89860000000000000001"
+		return w
+	}
+	w := newWorker()
+	w.pollOnce(ctx)
+	w.pollOnce(ctx)
+	if len(st.savedSMS) != 1 || st.savedSMS[0].FullText != "AB" || len(modem.deletedLocs) != 0 {
+		t.Fatalf("retained message: %+v", st.savedSMS)
+	}
+	// A restart after a partial delete leaves just one committed slot.
+	modem.DeleteSMSLocation(1)
+	w = newWorker()
+	w.pollOnce(ctx)
+	now = now.Add(2 * time.Second)
+	w.pollOnce(ctx)
+	if len(st.savedSMS) != 1 || w.assembler.PendingCount() != 0 {
+		t.Fatal("replayed a fragment after restart")
+	}
+	modem.groups[0].Parts = []gammu.RawSMSPart{{Location: 2, Text: "new"}}
+	w.pollOnce(ctx)
+	if len(st.savedSMS) != 2 || st.savedSMS[1].FullText != "new" {
+		t.Fatalf("lost SMS in reused slot: %+v", st.savedSMS)
+	}
+	keep = true // enable deletion of the previously retained message
+	w.pollOnce(ctx)
+	if len(st.savedSMS) != 2 || len(modem.groups) != 0 || len(st.receipts[w.receiptSource]) != 0 {
+		t.Fatal("cleanup replayed SMS or failed to release receipts")
+	}
 }
 
 type mockFactory struct {

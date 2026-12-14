@@ -42,6 +42,8 @@ type SMSPartRecord struct {
 
 // IncomingSMSRecord holds a complete (or timeout-flushed) SMS ready to persist into MySQL.
 type IncomingSMSRecord struct {
+	SIMKey        string
+	PartKeys      []PartKey
 	PhoneID       string
 	DeviceLabel   string
 	DevicePort    string
@@ -143,6 +145,8 @@ type DBHealthSnapshot struct {
 // Store defines the persistence operations required by TTY workers and the Telegram dispatcher.
 type Store interface {
 	SaveIncomingSMS(ctx context.Context, rec IncomingSMSRecord) (inboxID int64, queueID int64, err error)
+	ListSMSReceipts(ctx context.Context, simKey string) (map[PartKey]bool, error)
+	ForgetSMSReceipts(ctx context.Context, simKey string, keys []PartKey) error
 	RecordSentSMS(ctx context.Context, rec SentSMSRecord) error
 	UpsertPhoneOnline(ctx context.Context, st PhoneStatus) error
 	MarkPhoneOffline(ctx context.Context, phoneID, imei string) error
@@ -668,6 +672,10 @@ func (s *MySQLStore) SaveIncomingSMS(ctx context.Context, rec IncomingSMSRecord)
 			_ = tx.Rollback()
 		}()
 
+		if err := claimParts(ctx, tx, rec.SIMKey, rec.PartKeys); err != nil {
+			return err
+		}
+
 		const insertInboxSQL = `INSERT INTO inbox (ReceivingDateTime, Text, SenderNumber, Coding, SMSCNumber, UDH, Class, TextDecoded, RecipientID) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 		recvTime := rec.ReceivingTime
@@ -676,6 +684,7 @@ func (s *MySQLStore) SaveIncomingSMS(ctx context.Context, rec IncomingSMSRecord)
 		}
 
 		var localInboxID int64
+		var additionalIDs []int64
 		if s.inboxStorageMode == config.InboxModeRawParts && len(rec.Parts) > 0 {
 			for idx, part := range rec.Parts {
 				pTime := part.ReceivingTime
@@ -697,11 +706,14 @@ func (s *MySQLStore) SaveIncomingSMS(ctx context.Context, rec IncomingSMSRecord)
 				if err != nil {
 					return fmt.Errorf("insert inbox part %d: %w", idx+1, err)
 				}
+				id, err := res.LastInsertId()
+				if err != nil {
+					return fmt.Errorf("get inbox last insert id: %w", err)
+				}
 				if idx == 0 {
-					localInboxID, err = res.LastInsertId()
-					if err != nil {
-						return fmt.Errorf("get inbox last insert id: %w", err)
-					}
+					localInboxID = id
+				} else {
+					additionalIDs = append(additionalIDs, id)
 				}
 			}
 		} else {
@@ -760,6 +772,11 @@ func (s *MySQLStore) SaveIncomingSMS(ctx context.Context, rec IncomingSMSRecord)
 			localQueueID, err = qRes.LastInsertId()
 			if err != nil {
 				return fmt.Errorf("get queue last insert id: %w", err)
+			}
+			for _, id := range additionalIDs {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO telegram_notify_parts (queue_id, inbox_id) VALUES (?, ?)`, localQueueID, id); err != nil {
+					return fmt.Errorf("link inbox part: %w", err)
+				}
 			}
 		}
 
@@ -924,22 +941,24 @@ LIMIT ?`
 // MarkNotificationSent marks a notification task as sent and optionally updates Gammu's inbox.Processed.
 func (s *MySQLStore) MarkNotificationSent(ctx context.Context, queueID, inboxID int64) error {
 	return s.withRetry(ctx, "mark_notification_sent", func() error {
-		if _, err := s.db.ExecContext(ctx,
-			`UPDATE telegram_notify_queue SET status = 'sent', last_error = NULL WHERE id = ?`,
-			queueID,
-		); err != nil {
+		const markSent = `UPDATE telegram_notify_queue SET status = 'sent', last_error = NULL WHERE id = ?`
+		if !s.markInboxProcessedOnPush || inboxID == 0 {
+			_, err := s.db.ExecContext(ctx, markSent, queueID)
+			return err
+		}
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, markSent, queueID); err != nil {
 			return fmt.Errorf("mark notification %d sent: %w", queueID, err)
 		}
-
-		if s.markInboxProcessedOnPush && inboxID > 0 {
-			if _, err := s.db.ExecContext(ctx,
-				`UPDATE inbox SET Processed = 'true' WHERE ID = ?`,
-				inboxID,
-			); err != nil {
-				return fmt.Errorf("mark inbox %d processed: %w", inboxID, err)
-			}
+		if _, err := tx.ExecContext(ctx, `UPDATE inbox SET Processed = 'true' WHERE ID = ? OR ID IN
+			(SELECT inbox_id FROM telegram_notify_parts WHERE queue_id = ?)`, inboxID, queueID); err != nil {
+			return fmt.Errorf("mark inbox %d processed: %w", inboxID, err)
 		}
-		return nil
+		return tx.Commit()
 	})
 }
 

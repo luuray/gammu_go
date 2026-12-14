@@ -159,6 +159,7 @@ func TestTelegramClientProxyConfiguration(t *testing.T) {
 }
 
 type fakeNotifyStore struct {
+	store.Store
 	mu           sync.Mutex
 	tasks        []store.NotificationTask
 	sentIDs      []int64

@@ -122,6 +122,8 @@ type DeviceWorker struct {
 	connectedNode      NodeIdentity
 	lastIMEI           string
 	activeSIM          ResolvedSIM
+	receiptSource      string
+	receipts           map[store.PartKey]bool
 	consecutiveErrors  int
 	backoff            time.Duration
 	needsRecoveryAlert bool
@@ -367,6 +369,8 @@ func (w *DeviceWorker) tryConnect(ctx context.Context) error {
 
 	resolved := w.resolver.Resolve(w.cfg, info)
 	w.activeSIM = resolved
+	w.receiptSource = receiptSource(info, w.cfg.Port)
+	w.receipts = nil
 
 	timeoutSec := int(w.cfg.HeartbeatInterval.Seconds()) * 3
 	if timeoutSec < 60 {
@@ -622,7 +626,16 @@ func (w *DeviceWorker) pollOnce(ctx context.Context) {
 	w.status.ConsecutiveErrors = 0
 	w.statusMu.Unlock()
 
-	readyMsgs := w.assembler.Process(groups, w.now())
+	if w.receipts == nil {
+		w.receipts, err = w.store.ListSMSReceipts(ctx, w.receiptSource)
+		if err != nil {
+			w.receipts = nil
+			w.logger.Error("load SMS receipts failed, keeping SMS on SIM", "error", err)
+			return
+		}
+	}
+	pending, present := w.pendingParts(groups)
+	readyMsgs := w.assembler.Process(pending, w.now())
 	w.statusMu.Lock()
 	w.status.PendingMultipart = w.assembler.PendingCount()
 	lastInfo := w.lastInfo
@@ -636,6 +649,8 @@ func (w *DeviceWorker) pollOnce(ctx context.Context) {
 			return
 		}
 		inboxID, queueID, saveErr := w.store.SaveIncomingSMS(ctx, store.IncomingSMSRecord{
+			SIMKey:        w.receiptSource,
+			PartKeys:      msg.PartKeys,
 			PhoneID:       active.EffectiveID,
 			DeviceLabel:   active.Label,
 			DevicePort:    w.cfg.Port,
@@ -653,6 +668,11 @@ func (w *DeviceWorker) pollOnce(ctx context.Context) {
 			EnqueuePush:   w.opts.EnqueueSMSPush,
 		})
 		if saveErr != nil {
+			if errors.Is(saveErr, store.ErrAlreadyStored) {
+				// A COMMIT reply may have been lost. Reload before any deletes.
+				w.receipts = nil
+				return
+			}
 			// Do NOT delete from SIM if MySQL commit failed; next poll will safely retry.
 			w.logger.Error("persist SMS to MySQL failed, keeping SMS on SIM for retry",
 				"sim_id", active.EffectiveID,
@@ -663,6 +683,9 @@ func (w *DeviceWorker) pollOnce(ctx context.Context) {
 			continue
 		}
 
+		for _, key := range msg.PartKeys {
+			w.receipts[key] = true
+		}
 		w.logger.Info("SMS persisted to MySQL",
 			"sim_id", active.EffectiveID,
 			"iccid", active.ICCID,
@@ -676,19 +699,8 @@ func (w *DeviceWorker) pollOnce(ctx context.Context) {
 		if w.opts.EnqueueSMSPush && w.opts.TriggerNotifier != nil {
 			w.opts.TriggerNotifier()
 		}
-
-		if w.cfg.DeleteAfterStoreEnabled() {
-			for _, loc := range msg.Locations {
-				if delErr := w.modem.DeleteSMSLocation(loc); delErr != nil {
-					w.logger.Warn("failed to delete stored SMS slot from SIM", "location", loc, "error", delErr)
-					if gammu.IsImmediateDisconnect(delErr) {
-						w.handleRuntimeDisconnect(ctx, fmt.Sprintf("删卡时串口断开: %v", delErr))
-						return
-					}
-				}
-			}
-		}
 	}
+	w.cleanStoredParts(ctx, present)
 }
 
 func (w *DeviceWorker) heartbeatOnce(ctx context.Context) {

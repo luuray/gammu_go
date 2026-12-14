@@ -108,6 +108,18 @@ var migrationStatements = []string{
 		PRIMARY KEY (sim_key),
 		UNIQUE KEY uk_alias (alias)
 	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+
+	`CREATE TABLE IF NOT EXISTS sms_part_receipts (
+		sim_key VARBINARY(255) NOT NULL,
+		part_key BINARY(32) NOT NULL,
+		PRIMARY KEY (sim_key, part_key)
+	) ENGINE=InnoDB`,
+
+	`CREATE TABLE IF NOT EXISTS telegram_notify_parts (
+		queue_id BIGINT UNSIGNED NOT NULL,
+		inbox_id INT UNSIGNED NOT NULL,
+		PRIMARY KEY (queue_id, inbox_id)
+	) ENGINE=InnoDB`,
 }
 
 // AutoMigrate idempotently ensures Gammu-compatible tables, telegram_notify_queue, and

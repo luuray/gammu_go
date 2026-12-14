@@ -105,3 +105,17 @@ CREATE TABLE IF NOT EXISTS `telegram_sim_aliases` (
   PRIMARY KEY (`sim_key`),
   UNIQUE KEY `uk_alias` (`alias`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Only retain receipts for parts that may still be on the SIM.
+CREATE TABLE IF NOT EXISTS sms_part_receipts (
+  sim_key VARBINARY(255) NOT NULL,
+  part_key BINARY(32) NOT NULL,
+  PRIMARY KEY (sim_key, part_key)
+) ENGINE=InnoDB;
+
+-- Additional raw_parts inbox IDs (the first ID lives on telegram_notify_queue).
+CREATE TABLE IF NOT EXISTS telegram_notify_parts (
+  queue_id BIGINT UNSIGNED NOT NULL,
+  inbox_id INT UNSIGNED NOT NULL,
+  PRIMARY KEY (queue_id, inbox_id)
+) ENGINE=InnoDB;

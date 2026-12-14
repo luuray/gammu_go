@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -37,7 +38,9 @@ func TestMySQLIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkEmpty()
-	cfg := config.Config{MySQL: config.MySQLConfig{DSN: dsn}}
+	cfg := config.Config{MySQL: config.MySQLConfig{
+		DSN: dsn, InboxStorageMode: config.InboxModeRawParts, MarkInboxProcessedOnPush: true,
+	}}
 	cfg.ApplyDefaults()
 	st, err := OpenMySQL(ctx, cfg.MySQL)
 	if err != nil {
@@ -61,5 +64,40 @@ func TestMySQLIntegration(t *testing.T) {
 	}
 	if err := st.MarkNotificationSent(ctx, id, 0); err != nil {
 		t.Fatal(err)
+	}
+
+	rec := IncomingSMSRecord{
+		SIMKey: "iccid:test", PhoneID: "test", ReceivingTime: at, FullText: "AB", EnqueuePush: true,
+		Parts: []SMSPartRecord{{TextDecoded: "A"}, {TextDecoded: "B"}}, PartKeys: []PartKey{{1}, {2}},
+	}
+	first, queue, err := st.SaveIncomingSMS(ctx, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replay the group as if the connection had dropped after COMMIT.
+	if _, _, err := st.SaveIncomingSMS(ctx, rec); !errors.Is(err, ErrAlreadyStored) {
+		t.Fatalf("retry returned %v", err)
+	}
+	if receipts, err := st.ListSMSReceipts(ctx, rec.SIMKey); err != nil || len(receipts) != 2 {
+		t.Fatalf("receipts: %v, err=%v", receipts, err)
+	}
+	if tasks, err := st.FetchPendingNotifications(ctx, 10); err != nil || len(tasks) != 1 {
+		t.Fatalf("expected one push: %+v, err=%v", tasks, err)
+	}
+	if err := st.MarkNotificationSent(ctx, queue, first); err != nil {
+		t.Fatal(err)
+	}
+	var total, processed int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*), SUM(Processed='true') FROM inbox`).Scan(&total, &processed); err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 || processed != 2 {
+		t.Fatalf("got %d inbox rows, %d processed", total, processed)
+	}
+	if err := st.ForgetSMSReceipts(ctx, rec.SIMKey, rec.PartKeys); err != nil {
+		t.Fatal(err)
+	}
+	if receipts, err := st.ListSMSReceipts(ctx, rec.SIMKey); err != nil || len(receipts) != 0 {
+		t.Fatalf("receipts after delete: %v, err=%v", receipts, err)
 	}
 }

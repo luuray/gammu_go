@@ -131,6 +131,8 @@ func TestSaveIncomingSMSRawPartsMode(t *testing.T) {
 	mock.ExpectExec(`INSERT INTO telegram_notify_queue`).
 		WithArgs(EventTypeSMS, int64(70), "sim2", "联通副卡", "/dev/ttyUSB2", "", "", "10010", "+86130", recvTime, "Part1Part2", "2/2").
 		WillReturnResult(sqlmock.NewResult(201, 1))
+	mock.ExpectExec(`INSERT INTO telegram_notify_parts`).WithArgs(int64(201), int64(71)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
 	inboxID, queueID, err := st.SaveIncomingSMS(context.Background(), IncomingSMSRecord{
@@ -157,12 +159,14 @@ func TestSaveIncomingSMSRawPartsMode(t *testing.T) {
 	}
 
 	// MarkNotificationSent should also update inbox.Processed = 'true' when markInboxProcessedOnPush=true
+	mock.ExpectBegin()
 	mock.ExpectExec(`UPDATE telegram_notify_queue SET status = 'sent', last_error = NULL WHERE id = \?`).
 		WithArgs(int64(201)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(`UPDATE inbox SET Processed = 'true' WHERE ID = \?`).
-		WithArgs(int64(70)).
-		WillReturnResult(sqlmock.NewResult(0, 1))
+		WithArgs(int64(70), int64(201)).
+		WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectCommit()
 
 	if err := st.MarkNotificationSent(context.Background(), 201, 70); err != nil {
 		t.Fatalf("MarkNotificationSent failed: %v", err)

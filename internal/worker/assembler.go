@@ -28,6 +28,7 @@ type ReadyMessage struct {
 	PartInfo      string
 	Incomplete    bool
 	Parts         []store.SMSPartRecord
+	PartKeys      []store.PartKey
 	Locations     []int
 }
 
@@ -170,10 +171,12 @@ func buildReadyMessage(decodedText string, parts []gammu.RawSMSPart, expectedPar
 	}
 
 	partRecords := make([]store.SMSPartRecord, 0, len(parts))
+	keys := make([]store.PartKey, 0, len(parts))
 	locations := make([]int, 0, len(parts))
 	seenLoc := make(map[int]struct{}, len(parts))
 
 	for _, p := range parts {
+		keys = append(keys, partKey(p))
 		partRecords = append(partRecords, store.SMSPartRecord{
 			ReceivingTime: p.ReceivingTime,
 			SenderNumber:  p.SenderNumber,
@@ -204,6 +207,7 @@ func buildReadyMessage(decodedText string, parts []gammu.RawSMSPart, expectedPar
 		PartInfo:      partInfo,
 		Incomplete:    incomplete,
 		Parts:         partRecords,
+		PartKeys:      keys,
 		Locations:     locations,
 	}
 }
