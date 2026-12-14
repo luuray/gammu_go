@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -686,7 +687,7 @@ func runDeviceScanAndSelect(
 		}
 	}
 
-	var selectedPorts []ScannedPort
+	var selectedPorts []portSelection
 	if len(scanned) > 0 {
 		defSel := formatIndexList(defaultIndices)
 		if defSel == "" && len(cfg.Devices) > 0 {
@@ -737,47 +738,31 @@ func runDeviceScanAndSelect(
 		}
 	}
 
-	// Optional /dev/serial/by-id preference only when distinct symlinks exist.
-	useByID := false
-	hasByID := false
-	for _, sp := range selectedPorts {
-		if sp.ByIDPath != "" {
-			hasByID = true
-			break
-		}
-	}
-	if hasByID {
-		var err error
-		useByID, err = p.askYesNo("是否优先使用 /dev/serial/by-id/... 路径？（若多口同型号猫池无独立序列号建议选 n）", false)
-		if err != nil {
-			return nil, daemonRunning, err
-		}
+	preference, err := askPortPreference(p, selectedPorts)
+	if err != nil {
+		return nil, daemonRunning, err
 	}
 
 	// Preserve existing DeviceConfig tuning parameters for matched ports.
 	existingByPort := make(map[string]config.DeviceConfig, len(cfg.Devices))
 	for _, d := range cfg.Devices {
 		existingByPort[canonicalPortPath(d.Port)] = d
-		existingByPort[d.Port] = d
 	}
 
 	newDevices := make([]config.DeviceConfig, 0, len(selectedPorts))
-	seenPort := make(map[string]struct{}, len(selectedPorts))
+	selected := make([]ScannedPort, 0, len(selectedPorts))
 	for _, sp := range selectedPorts {
-		portPath := sp.Port
-		if useByID && sp.ByIDPath != "" {
-			portPath = sp.ByIDPath
+		dev := existingByPort[canonicalPortPath(sp.Port)]
+		switch {
+		case sp.explicitPath != "":
+			dev.Port = sp.explicitPath
+		case preference == "by-path" && sp.ByPath != "":
+			dev.Port = sp.ByPath
+		case preference == "by-id" && sp.ByIDPath != "":
+			dev.Port = sp.ByIDPath
+		case preference == "tty" || dev.Port == "":
+			dev.Port = sp.Port
 		}
-		if _, dup := seenPort[portPath]; dup {
-			continue
-		}
-		seenPort[portPath] = struct{}{}
-
-		dev := existingByPort[portPath]
-		if dev.Port == "" {
-			dev = existingByPort[canonicalPortPath(sp.Port)]
-		}
-		dev.Port = portPath
 		dev.Connection = connStr
 		if iccidATCmd != "" {
 			dev.ICCIDATCmd = iccidATCmd
@@ -786,11 +771,47 @@ func runDeviceScanAndSelect(
 			dev.NumberATCmd = numberATCmd
 		}
 		newDevices = append(newDevices, dev)
+		sp.Port = dev.Port
+		selected = append(selected, sp.ScannedPort)
 	}
 	cfg.Devices = newDevices
 
 	// Return only the selected ports (so SIM wizard focuses on cards in selected modems).
-	return selectedPorts, daemonRunning, nil
+	return selected, daemonRunning, nil
+}
+
+func askPortPreference(p *prompter, ports []portSelection) (string, error) {
+	var hasPath, hasID bool
+	for _, sp := range ports {
+		if sp.explicitPath != "" {
+			continue
+		}
+		hasPath = hasPath || sp.ByPath != ""
+		hasID = hasID || sp.ByIDPath != ""
+	}
+	if !hasPath && !hasID {
+		return "keep", nil
+	}
+	choices := []string{"keep", "tty"}
+	if hasPath {
+		choices = append(choices, "by-path")
+		fmt.Fprintln(p.out, "by-path 按 USB 物理插口固定，适合同型号、无独立序列号的猫池。")
+	}
+	if hasID {
+		choices = append(choices, "by-id")
+	}
+	prompt := "按编号选择的串口优先使用哪种路径？（" + strings.Join(choices, " / ") + "；keep 保留原配置，新端口使用 tty）"
+	for {
+		choice, err := p.askLine(prompt, "keep")
+		if err != nil {
+			return "", err
+		}
+		choice = strings.ToLower(choice)
+		if slices.Contains(choices, choice) {
+			return choice, nil
+		}
+		fmt.Fprintln(p.out, "请输入上面列出的路径类型。")
+	}
 }
 
 func runSIMProfilesStep(p *prompter, out io.Writer, cfg *config.Config, scanned []ScannedPort, manualOnly bool) error {
@@ -1596,15 +1617,21 @@ func formatIndexList(nums []int) string {
 	return strings.Join(parts, ",")
 }
 
-func parsePortSelection(raw string, scanned []ScannedPort) ([]ScannedPort, error) {
-	var out []ScannedPort
+type portSelection struct {
+	ScannedPort
+	explicitPath string
+}
+
+func parsePortSelection(raw string, scanned []ScannedPort) ([]portSelection, error) {
+	var out []portSelection
 	seen := make(map[string]struct{})
-	addScanned := func(sp ScannedPort) {
-		if _, dup := seen[sp.Port]; dup {
+	addScanned := func(sp ScannedPort, explicitPath string) {
+		key := canonicalPortPath(sp.Port)
+		if _, dup := seen[key]; dup {
 			return
 		}
-		seen[sp.Port] = struct{}{}
-		out = append(out, sp)
+		seen[key] = struct{}{}
+		out = append(out, portSelection{ScannedPort: sp, explicitPath: explicitPath})
 	}
 
 	tokens := strings.FieldsFunc(raw, func(r rune) bool {
@@ -1616,17 +1643,15 @@ func parsePortSelection(raw string, scanned []ScannedPort) ([]ScannedPort, error
 			continue
 		}
 		if strings.HasPrefix(tok, "/") {
-			matched := false
+			target := canonicalPortPath(tok)
+			match := ScannedPort{Port: tok}
 			for _, sp := range scanned {
-				if sp.Port == tok || sp.ByIDPath == tok {
-					addScanned(sp)
-					matched = true
+				if sp.Port == target || sp.Port == tok || sp.ByIDPath == tok || sp.ByPath == tok {
+					match = sp
 					break
 				}
 			}
-			if !matched {
-				addScanned(ScannedPort{Port: tok})
-			}
+			addScanned(match, tok)
 			continue
 		}
 		if strings.Contains(tok, "-") {
@@ -1637,7 +1662,7 @@ func parsePortSelection(raw string, scanned []ScannedPort) ([]ScannedPort, error
 				return nil, fmt.Errorf("无效编号范围 %q", tok)
 			}
 			for i := start; i <= end; i++ {
-				addScanned(scanned[i-1])
+				addScanned(scanned[i-1], "")
 			}
 			continue
 		}
@@ -1645,7 +1670,7 @@ func parsePortSelection(raw string, scanned []ScannedPort) ([]ScannedPort, error
 		if err != nil || idx < 1 || idx > len(scanned) {
 			return nil, fmt.Errorf("无效编号或路径 %q（有效编号 1-%d，或输入 /dev/... 路径）", tok, len(scanned))
 		}
-		addScanned(scanned[idx-1])
+		addScanned(scanned[idx-1], "")
 	}
 	return out, nil
 }

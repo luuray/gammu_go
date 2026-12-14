@@ -163,16 +163,18 @@ func defaultConfigFilePath() string {
 	return "config.yaml"
 }
 
-// PortCandidate represents one discovered Linux serial port and its optional /dev/serial/by-id symlink.
+// PortCandidate represents one Linux serial port and its optional udev links.
 type PortCandidate struct {
 	Port     string
 	ByIDPath string
+	ByPath   string
 }
 
 // ScannedPort holds the combined AT/daemon probe result for a single physical TTY port.
 type ScannedPort struct {
 	Port         string `json:"port"`
 	ByIDPath     string `json:"by_id_path,omitempty"`
+	ByPath       string `json:"by_path,omitempty"`
 	Source       string `json:"source"`
 	ATResponsive bool   `json:"at_responsive"`
 	Manufacturer string `json:"manufacturer,omitempty"`
@@ -196,73 +198,84 @@ type ScanOptions struct {
 	SocketPath  string
 }
 
-// DiscoverLinuxSerialCandidates enumerates /dev/ttyUSB*, /dev/ttyACM*, /dev/ttyAMA*,
-// maps unique /dev/serial/by-id/* symlinks, and merges any extra configured ports.
+// DiscoverLinuxSerialCandidates merges local TTYs, udev links and configured ports.
 func DiscoverLinuxSerialCandidates(extraPorts []string) []PortCandidate {
-	byIDMap := make(map[string]string)
-	byIDCount := make(map[string]int)
-	if byIDs, err := filepath.Glob("/dev/serial/by-id/*"); err == nil {
-		sort.Strings(byIDs)
-		for _, link := range byIDs {
-			target, err := filepath.EvalSymlinks(link)
-			if err != nil || target == "" {
-				continue
-			}
-			byIDCount[target]++
-			if byIDCount[target] == 1 {
-				byIDMap[target] = link
-			} else {
-				delete(byIDMap, target)
-			}
+	return serialCandidates("/dev", extraPorts, false)
+}
+
+func serialLinks(dir string, uniqueOnly bool) map[string]string {
+	links := make(map[string]string)
+	// Glob is sorted. udev may publish multiple by-path variants for the
+	// same USB interface; keep the first unless a specific link was requested.
+	matches, _ := filepath.Glob(filepath.Join(dir, "*"))
+	for _, link := range matches {
+		target, err := filepath.EvalSymlinks(link)
+		if err != nil || target == link {
+			continue
+		}
+		if _, seen := links[target]; !seen {
+			links[target] = link
+		} else if uniqueOnly {
+			links[target] = ""
 		}
 	}
+	return links
+}
 
-	seen := make(map[string]struct{})
-	var rawPorts []string
-	addPort := func(p string) {
-		trimmed := strings.TrimSpace(p)
-		if trimmed == "" {
+func serialCandidates(devDir string, ports []string, only bool) []PortCandidate {
+	idDir := filepath.Join(devDir, "serial/by-id")
+	pathDir := filepath.Join(devDir, "serial/by-path")
+	byID := serialLinks(idDir, true)
+	byPath := serialLinks(pathDir, false)
+
+	var out []PortCandidate
+	seen := make(map[string]bool)
+	addPort := func(port string) {
+		port = strings.TrimSpace(port)
+		target := canonicalPortPath(port)
+		if target == "" || seen[target] {
 			return
 		}
-		resolved := trimmed
-		if target, err := filepath.EvalSymlinks(trimmed); err == nil && target != "" {
-			resolved = target
-			if strings.HasPrefix(trimmed, "/dev/serial/by-id/") && byIDMap[resolved] == "" {
-				byIDMap[resolved] = trimmed
+		seen[target] = true
+		cand := PortCandidate{Port: target, ByIDPath: byID[target], ByPath: byPath[target]}
+		if target != port {
+			switch filepath.Dir(port) {
+			case idDir:
+				if cand.ByIDPath == "" {
+					cand.ByIDPath = port
+				}
+			case pathDir:
+				cand.ByPath = port
 			}
 		}
-		if _, dup := seen[resolved]; dup {
-			return
+		if only {
+			cand.Port = port
 		}
-		seen[resolved] = struct{}{}
-		rawPorts = append(rawPorts, resolved)
+		out = append(out, cand)
 	}
-
-	for _, pattern := range []string{"/dev/ttyUSB*", "/dev/ttyACM*", "/dev/ttyAMA*"} {
-		if matches, err := filepath.Glob(pattern); err == nil {
-			for _, m := range matches {
-				addPort(m)
-			}
+	for _, port := range ports {
+		addPort(port)
+	}
+	if only {
+		return out
+	}
+	for _, pattern := range []string{"ttyUSB*", "ttyACM*", "ttyAMA*"} {
+		matches, _ := filepath.Glob(filepath.Join(devDir, pattern))
+		for _, m := range matches {
+			addPort(m)
 		}
 	}
-	for target := range byIDMap {
+	for target, link := range byID {
+		if link != "" {
+			addPort(target)
+		}
+	}
+	for target := range byPath {
 		addPort(target)
 	}
-	for _, extra := range extraPorts {
-		addPort(extra)
-	}
-
-	sort.Slice(rawPorts, func(i, j int) bool {
-		return naturalLess(rawPorts[i], rawPorts[j])
+	sort.Slice(out, func(i, j int) bool {
+		return naturalLess(out[i].Port, out[j].Port)
 	})
-
-	out := make([]PortCandidate, 0, len(rawPorts))
-	for _, p := range rawPorts {
-		out = append(out, PortCandidate{
-			Port:     p,
-			ByIDPath: byIDMap[p],
-		})
-	}
 	return out
 }
 
@@ -291,18 +304,7 @@ func ScanPorts(ctx context.Context, opts ScanOptions, deps Dependencies) ([]Scan
 
 	var candidates []PortCandidate
 	if len(opts.OnlyPorts) > 0 {
-		seen := make(map[string]struct{}, len(opts.OnlyPorts))
-		for _, p := range opts.OnlyPorts {
-			trimmed := strings.TrimSpace(p)
-			if trimmed == "" {
-				continue
-			}
-			if _, dup := seen[trimmed]; dup {
-				continue
-			}
-			seen[trimmed] = struct{}{}
-			candidates = append(candidates, PortCandidate{Port: trimmed})
-		}
+		candidates = serialCandidates("/dev", opts.OnlyPorts, true)
 	} else {
 		extra := append([]string(nil), opts.ExtraPorts...)
 		for _, d := range daemonByPort {
@@ -319,6 +321,7 @@ func ScanPorts(ctx context.Context, opts ScanOptions, deps Dependencies) ([]Scan
 		sp := ScannedPort{
 			Port:     cand.Port,
 			ByIDPath: cand.ByIDPath,
+			ByPath:   cand.ByPath,
 		}
 
 		canonKey := canonicalPortPath(cand.Port)
@@ -532,6 +535,11 @@ func renderScannedPortsTable(w io.Writer, ports []ScannedPort, numbered bool) {
 		}
 	}
 	_ = tw.Flush()
+	for _, p := range ports {
+		if p.ByPath != "" && p.ByPath != p.Port {
+			fmt.Fprintf(w, "  %s → %s\n", p.Port, p.ByPath)
+		}
+	}
 }
 
 func formatModelIMEI(mfr, model, imei string) string {
