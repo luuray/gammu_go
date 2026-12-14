@@ -63,7 +63,7 @@ cp config.example.yaml config.yaml
 ```
 
 ### 兼容原版 Gammu MySQL 的关键选项
-- **升级现有部署**：默认自动迁移会补建 `sms_part_receipts`、`telegram_notify_parts`、`telegram_notify_delivery` 三张辅助表。设置 `mysql.auto_migrate: false` 时，请先在目标库执行新版 [`deploy/sql/gammu_mysql.sql`](deploy/sql/gammu_mysql.sql)，再启动新版服务。向导的 MySQL 连通性测试只执行 Ping，不会建表。服务自动开启 DSN 的 `parseTime=true`。
+- **升级现有部署**：默认自动迁移会补建 `sms_part_receipts`、`telegram_notify_parts`、`telegram_notify_delivery`、`telegram_dnd_settings` 和 `telegram_dnd_hold`。设置 `mysql.auto_migrate: false` 时，请先在目标库执行新版 [`deploy/sql/gammu_mysql.sql`](deploy/sql/gammu_mysql.sql)，再启动新版服务。即使未启用免打扰，Telegram 队列也需要这两张 DND 表。向导的 MySQL 连通性测试只执行 Ping，不会建表。服务自动开启 DSN 的 `parseTime=true`。
 - `delete_after_store: false` 时保留卡内短信。每个分片的槽位、原始时间、正文和 UDH 等信息参与生成指纹，与入库事务一起记录。重复轮询、重启和部分删卡失败时会跳过已入库分片，删除成功或发现槽位已清空后释放记录。
 - Telegram 按队列任务和 Chat ID 保存已确认的分段进度。一个会话失败不会阻止投递到其他会话；重试从尚未确认的段继续。若 Telegram 已接收但响应丢失，或本地进度写入失败，仍可能重复投递。
 - 建表 SQL 位于 [`deploy/sql/gammu_mysql.sql`](deploy/sql/gammu_mysql.sql)。开启 `mysql.auto_migrate: true` 时程序会自动幂等创建缺失的表，**绝不会对已有的 `gammu`、`inbox`、`phones` 表执行 `ALTER TABLE`**。
@@ -155,7 +155,51 @@ sudo journalctl -u gammu-smsd-go -f
 | `/send <卡标识> <号码> <内容>` | 支持按 **SIM 别名 / SIM ID / 本机号 / ICCID / 唯一尾号(>=4位) / 当前端口** 动态定位目标卡所在 TTY 发送短信（支持中文长短信与多行正文，发信前二次校验 ICCID 防串卡），并归档至 Gammu `sentitems` 表 | `/send yd1 +8613800138000 您好，测试短信` |
 | `/alias <卡标识/端口> <新别名> [备注]` | 为指定 SIM 卡动态绑定或修改快捷别名（持久化到 MySQL `telegram_sim_aliases` 表，重启及 TTY 顺序变化后依然生效） | `/alias /dev/ttyUSB0 yd1 移动主卡` |
 | `/setcommand` | 通过 `setMyCommands` 重新注册机器人的默认命令菜单，无需重启服务。也支持 `/setcommands` | `/setcommand` |
+| `/dnd` | 查看免打扰时段、策略、预计恢复时间和待补推数量，或在线修改设置 | `/dnd help` |
 | `/help` | 查看所有命令说明与发信示例 | `/help` |
+
+### 免打扰与汇总补推
+
+默认关闭。要在每天 **23:00 至次日 08:00** 暂停短信和系统通知、早上统一汇总，使用默认配置时直接向 Bot 发送 `/dnd on`。也可以在 `config.yaml` 现有的 `telegram` 节点下加入 `dnd`，然后重启服务：
+
+```yaml
+telegram:
+  dnd:
+    enabled: true
+    timezone: "Asia/Shanghai"
+    periods:
+      - start: "23:00"
+        end: "08:00"
+    sms: "digest"
+    system: "digest"
+```
+
+每天按指定时区执行，包含开始时刻，不含结束时刻。可添加多个时段；相邻或重叠时段连续生效，最后一个时段结束才补推。开始和结束不能相同，合并后不能覆盖全天。
+
+| `sms` / `system` 策略 | 时段内 | 时段结束 |
+| --- | --- | --- |
+| `digest`（默认） | 暂停推送 | 按 SIM 卡分组、按时间整理短信，合并重复系统告警 |
+| `silent` | 立即发送，通知不响铃 | 不重复发送 |
+| `defer` | 暂停推送 | 逐条补发原消息 |
+| `normal` | 正常推送 | 不重复发送 |
+| `ignore` | 不推送 | 不补发，原短信保留在 `inbox` |
+
+例如，想让短信立即静音送达、系统告警留到早上汇总，发送 `/dnd sms silent` 和 `/dnd system digest`。`system` 适用于已开启的串口及 MySQL 告警。免打扰不影响收信、入库、SIM 卡清理或 Bot 命令回复。
+
+| Telegram 命令 | 效果 |
+| --- | --- |
+| `/dnd`、`/dnd help` | 查看状态及编号、查看用法 |
+| `/dnd on`、`/dnd off` | 启用定时，或关闭定时和临时免打扰并补推 |
+| `/dnd add 12:00 13:30`、`/dnd del 1` | 添加时段或按编号删除；添加后若未启用，发送 `/dnd on` |
+| `/dnd timezone Asia/Shanghai` | 设置时区 |
+| `/dnd sms digest`、`/dnd system defer` | 分别设置短信和系统通知策略 |
+| `/dnd now 2h` | 从现在起临时启用，也可用 `30m`，最长 30 天；与定时时段重叠时连续生效 |
+| `/dnd flush` | 立即请求补推积压，保留免打扰设置 |
+| `/dnd reset` | 清除 Telegram 覆盖及临时设置，恢复服务启动时加载的 YAML 配置 |
+
+设置由所有推送会话共用。Telegram 修改保存到 MySQL 后立即生效，重启仍优先于 YAML；仅使用 `now` 不会固定 YAML 中的定时配置。修改 YAML 后需重启服务，若 `/dnd` 显示配置来源为 Telegram，再用 `/dnd reset` 切回。
+
+短信和串口告警在 MySQL 队列中等待，等待期间不计失败重试。每批最多整理 100 条，长汇总自动分段，重启后按会话继续投递。MySQL 断连和恢复告警单独发送，等待补推时暂存在内存中，服务重启会丢失这部分告警。
 
 ### 权限与安全保护
 - **Chat 白名单**：仅响应来自 `telegram.chat_ids` 中配置的私聊或群组命令，其他陌生会话的命令会被静默忽略并记录 `WARN` 日志。

@@ -102,7 +102,19 @@ telegram:
   notify_device_events: true
   # 单个 TTY 断线告警冷却时间，防止接触不良频繁抖动刷屏
   device_alert_cooldown: 1m
-  # 是否启用 Bot 命令注册（setMyCommands）与轮询调用（/status、/devices、/send、/alias、/setcommand、/help）
+  # 免打扰默认关闭。Telegram /dnd 修改的配置存入 MySQL 并优先使用；/dnd reset 恢复下列设置。
+  dnd:
+    enabled: false
+    timezone: "Asia/Shanghai"
+    periods:                # 每日时段，包含开始，不含结束；支持跨天和多个时段
+      - start: "23:00"
+        end: "08:00"
+      # - start: "12:00"
+      #   end: "13:30"
+    # normal 正常推送 | silent 立即静音推送 | digest 结束后汇总 | defer 结束后逐条补发 | ignore 永不补发
+    sms: "digest"
+    system: "digest"        # 串口状态、MySQL 断连及恢复告警
+  # 是否启用 Bot 命令注册（setMyCommands）与轮询调用（/status、/devices、/send、/alias、/dnd、/setcommand、/help）
   commands_enabled: true
   # Telegram getUpdates 长轮询等待秒数（建议 20s~30s，最大 50s）
   command_poll_timeout: 25s
