@@ -31,6 +31,9 @@ func main() {
 	if subcmd, subArgs, ok := extractWizardOrScanArgs(rawArgs); ok {
 		var code int
 		if wizard.IsWizardSubcommand(subcmd) {
+			if strings.EqualFold(subcmd, "rebind") {
+				subArgs = append(subArgs, "-only", "rebind")
+			}
 			// RunWizardCLI manages SIGINT (double Ctrl-C to abort) and SIGTERM directly.
 			code = wizard.RunWizardCLI(context.Background(), subArgs, os.Stdin, os.Stdout, os.Stderr, version, nil)
 		} else {
@@ -242,7 +245,7 @@ func main() {
 	logger.Info("gammu-smsd-go stopped cleanly")
 }
 
-// extractWizardOrScanArgs checks whether argv invokes `wizard`/`init`/`setup`/`configure`
+// extractWizardOrScanArgs checks whether argv invokes `wizard`/`init`/`setup`/`configure`/`rebind`
 // or `scan`/`probe`, forwarding any leading global flags (-config, -socket, -json) into subArgs.
 func extractWizardOrScanArgs(args []string) (string, []string, bool) {
 	var prefix []string

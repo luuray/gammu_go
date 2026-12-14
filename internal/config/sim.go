@@ -17,6 +17,9 @@ type SIMProfileConfig struct {
 	Label       string   `yaml:"label"`
 	ICCID       string   `yaml:"iccid"`
 	PhoneNumber string   `yaml:"phone_number"`
+	// LastPort associates this profile with a devices entry for serial rebinding
+	// only. Runtime SIM identification always follows the card.
+	LastPort string `yaml:"last_port,omitempty"`
 }
 
 // AllAliases returns the deduplicated, trimmed list of aliases configured for this SIM profile.

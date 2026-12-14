@@ -24,7 +24,7 @@ import (
 // IsWizardSubcommand reports whether arg invokes the interactive configuration wizard.
 func IsWizardSubcommand(arg string) bool {
 	switch strings.ToLower(strings.TrimSpace(arg)) {
-	case "wizard", "init", "setup", "configure":
+	case "wizard", "init", "setup", "configure", "rebind":
 		return true
 	default:
 		return false

@@ -215,6 +215,11 @@ func TestWizardFullFlowFromExampleTemplate(t *testing.T) {
 	if len(saved.SIMs) != 2 {
 		t.Fatalf("expected 2 real SIMs (placeholders filtered), got %+v", saved.SIMs)
 	}
+	for i, sim := range saved.SIMs {
+		if sim.LastPort != saved.Devices[i].Port {
+			t.Fatalf("missing initial binding for %s: %q", sim.ID, sim.LastPort)
+		}
+	}
 	if saved.SIMs[0].ICCID != "89860099112233445566" || saved.SIMs[0].Alias != "yd1" || saved.SIMs[0].PhoneNumber != "+8613800138999" || saved.SIMs[0].Label != "移动主卡" {
 		t.Fatalf("unexpected SIM[0]: %+v", saved.SIMs[0])
 	}
@@ -493,7 +498,7 @@ func TestWizardDoubleCtrlCAbortAndSingleCtrlCContinue(t *testing.T) {
 	}()
 
 	// Wait until wizard is blocked on mode selection prompt.
-	waitForSubstring(t, &stdout, "请输入选项编号 (1-5)", 2*time.Second)
+	waitForSubstring(t, &stdout, "请输入选项编号", 2*time.Second)
 
 	// 1st Ctrl-C must NOT abort; it should display the double Ctrl-C hint and re-prompt.
 	sigCh <- os.Interrupt

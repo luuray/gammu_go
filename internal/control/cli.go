@@ -393,9 +393,12 @@ func printCLIHelp(w io.Writer) {
   gammu-smsd-go serve -config /etc/gammu-smsd-go/config.yaml
 
 交互式配置向导与串口扫描:
-  gammu-smsd-go wizard  [-config /etc/gammu-smsd-go/config.yaml] [-only all|sims|mysql|telegram]
+  gammu-smsd-go wizard  [-config /etc/gammu-smsd-go/config.yaml] [-only all|sims|rebind|mysql|telegram]
       (别名: init, setup, configure)
       自动扫描 TTY 串口并探测 SIM ICCID / 手机号 / IMEI，交互式完成 SIM 别名、MySQL 与 Telegram 配置
+
+  gammu-smsd-go rebind  [-config /etc/gammu-smsd-go/config.yaml] [-format keep|by-path|by-id]
+      按 ICCID / 本机号码重新匹配串口软链接，预览并确认后更新配置
 
   gammu-smsd-go scan    [-json] [-connection at115200] [-ports /dev/ttyUSB0,...]
       (别名: probe)

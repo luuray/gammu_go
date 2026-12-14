@@ -329,10 +329,15 @@ func RunWizardCLI(
 	fs := flag.NewFlagSet("wizard", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgFlag := fs.String("config", "", "target config.yaml path")
-	onlyFlag := fs.String("only", "", "optional section filter: all | sims | devices | mysql | telegram")
+	onlyFlag := fs.String("only", "", "optional section filter: all | sims | devices | rebind | mysql | telegram")
+	formatFlag := fs.String("format", "keep", "serial rebind link format: keep | by-path | by-id")
 	connFlag := fs.String("connection", "at115200", "default libgammu AT connection string")
 	sockFlag := fs.String("socket", "", "optional running daemon control socket path")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(stderr, "不支持的参数：%s\n", fs.Arg(0))
 		return 2
 	}
 
@@ -409,12 +414,8 @@ func RunWizardCLI(
 		} else {
 			cfg = loaded
 			isTemplate = config.LooksLikeTemplateConfig(cfg)
-			realSIMs := config.FilterPlaceholderSIMs(cfg.SIMs)
-			if len(realSIMs) < len(cfg.SIMs) {
-				cfg.SIMs = realSIMs
-			}
 			if isTemplate {
-				fmt.Fprintf(stdout, "检测到 %s 仍为示例模板配置，向导将自动过滤示例占位符。\n\n", targetPath)
+				fmt.Fprintf(stdout, "检测到 %s 仍为示例模板配置。\n\n", targetPath)
 			} else {
 				fmt.Fprintf(stdout, "已加载现有配置 %s（串口: %d 个，已绑定 SIM 档案: %d 个）。\n\n",
 					targetPath, len(cfg.Devices), len(cfg.SIMs))
@@ -435,6 +436,20 @@ func RunWizardCLI(
 	daemonRunning := false
 
 	// 4. TTY discovery & selection.
+	if mode == "rebind" {
+		opts := deviceScanOptions(cfg, *connFlag, sockPath)
+		var changed bool
+		changed, daemonRunning, err = runRebind(wizardCtx, p, stdout, cfg, opts, *formatFlag, deps)
+		if err != nil {
+			return handleWizardError(err, stderr)
+		}
+		if !changed {
+			fmt.Fprintln(stdout, "没有可更新的串口绑定，未写入配置。")
+			return 0
+		}
+	} else {
+		cfg.SIMs = config.FilterPlaceholderSIMs(cfg.SIMs)
+	}
 	if mode == "all" || mode == "devices_sims" {
 		scanned, daemonRunning, err = runDeviceScanAndSelect(wizardCtx, p, stdout, cfg, *connFlag, sockPath, deps)
 		if err != nil {
@@ -535,12 +550,14 @@ func selectWizardMode(p *prompter, out io.Writer, onlyFlag string, hasRealConfig
 		return "sims_only", nil
 	case "devices", "tty", "ttys":
 		return "devices_sims", nil
+	case "rebind":
+		return "rebind", nil
 	case "mysql", "db":
 		return "mysql", nil
 	case "telegram", "tg":
 		return "telegram", nil
 	default:
-		return "", fmt.Errorf("不支持的 -only 参数 %q（支持: all, sims, devices, mysql, telegram）", onlyFlag)
+		return "", fmt.Errorf("不支持的 -only 参数 %q（支持: all, sims, devices, rebind, mysql, telegram）", onlyFlag)
 	}
 
 	defChoice := "1"
@@ -554,9 +571,10 @@ func selectWizardMode(p *prompter, out io.Writer, onlyFlag string, hasRealConfig
 	fmt.Fprintln(out, "  3) 仅手动新增/编辑 SIM 卡 ICCID 档案（不扫描串口）")
 	fmt.Fprintln(out, "  4) 仅修改 MySQL 数据库配置")
 	fmt.Fprintln(out, "  5) 仅修改 Telegram Bot 配置")
+	fmt.Fprintln(out, "  6) 按 ICCID / 本机号码重绑定串口软链接（by-path / by-id）")
 
 	for {
-		choice, err := p.askLine("请输入选项编号 (1-5)", defChoice)
+		choice, err := p.askLine("请输入选项编号 (1-6)", defChoice)
 		if err != nil {
 			return "", err
 		}
@@ -571,10 +589,32 @@ func selectWizardMode(p *prompter, out io.Writer, onlyFlag string, hasRealConfig
 			return "mysql", nil
 		case "5":
 			return "telegram", nil
+		case "6":
+			return "rebind", nil
 		default:
-			fmt.Fprintln(out, "请输入 1 到 5 之间的数字。")
+			fmt.Fprintln(out, "请输入 1 到 6 之间的数字。")
 		}
 	}
+}
+
+func deviceScanOptions(cfg *config.Config, connection, socket string) ScanOptions {
+	if strings.TrimSpace(connection) == "" {
+		connection = "at115200"
+	}
+	if len(cfg.Devices) > 0 && cfg.Devices[0].Connection != "" {
+		connection = cfg.Devices[0].Connection
+	}
+	opts := ScanOptions{Connection: connection, SocketPath: socket}
+	for _, d := range cfg.Devices {
+		opts.ExtraPorts = append(opts.ExtraPorts, d.Port)
+		if opts.ICCIDATCmd == "" {
+			opts.ICCIDATCmd = d.ICCIDATCmd
+		}
+		if opts.NumberATCmd == "" {
+			opts.NumberATCmd = d.NumberATCmd
+		}
+	}
+	return opts
 }
 
 func runDeviceScanAndSelect(
@@ -588,42 +628,15 @@ func runDeviceScanAndSelect(
 ) ([]ScannedPort, bool, error) {
 	fmt.Fprintln(out, "\n--- 步骤 1：扫描 TTY 串口并探测 SIM 卡 ICCID ---")
 
-	if strings.TrimSpace(defaultConn) == "" {
-		defaultConn = "at115200"
-	}
-	if len(cfg.Devices) > 0 && cfg.Devices[0].Connection != "" {
-		defaultConn = cfg.Devices[0].Connection
-	}
-
-	connStr, err := p.askLine("libgammu 串口连接类型/波特率", defaultConn)
+	opts := deviceScanOptions(cfg, defaultConn, sockPath)
+	connStr, err := p.askLine("libgammu 串口连接类型/波特率", opts.Connection)
 	if err != nil {
 		return nil, false, err
 	}
-
-	var extraPorts []string
-	for _, d := range cfg.Devices {
-		extraPorts = append(extraPorts, d.Port)
-	}
-
-	iccidATCmd := ""
-	numberATCmd := ""
-	for _, d := range cfg.Devices {
-		if iccidATCmd == "" && d.ICCIDATCmd != "" {
-			iccidATCmd = d.ICCIDATCmd
-		}
-		if numberATCmd == "" && d.NumberATCmd != "" {
-			numberATCmd = d.NumberATCmd
-		}
-	}
+	opts.Connection = connStr
 
 	fmt.Fprintln(out, "正在扫描本地串口并通过 AT 指令探测模组 IMEI / SIM ICCID / 本机号...")
-	scanned, daemonRunning := ScanPorts(ctx, ScanOptions{
-		Connection:  connStr,
-		ExtraPorts:  extraPorts,
-		ICCIDATCmd:  iccidATCmd,
-		NumberATCmd: numberATCmd,
-		SocketPath:  sockPath,
-	}, deps)
+	scanned, daemonRunning := ScanPorts(ctx, opts, deps)
 	if p.isAborted() || ctx.Err() != nil {
 		return nil, daemonRunning, p.abortError()
 	}
@@ -652,21 +665,15 @@ func runDeviceScanAndSelect(
 				return nil, daemonRunning, err
 			}
 			if retryCustom {
-				iccidATCmd, err = p.askLine("自定义 ICCID 查询 AT 指令（如 AT+QCCID，留空跳过）", iccidATCmd)
+				opts.ICCIDATCmd, err = p.askLine("自定义 ICCID 查询 AT 指令（如 AT+QCCID，留空跳过）", opts.ICCIDATCmd)
 				if err != nil {
 					return nil, daemonRunning, err
 				}
-				numberATCmd, err = p.askLine("自定义本机号查询 AT 指令（如 AT+CNUM，留空跳过）", numberATCmd)
+				opts.NumberATCmd, err = p.askLine("自定义本机号查询 AT 指令（如 AT+CNUM，留空跳过）", opts.NumberATCmd)
 				if err != nil {
 					return nil, daemonRunning, err
 				}
-				scanned, daemonRunning = ScanPorts(ctx, ScanOptions{
-					Connection:  connStr,
-					ExtraPorts:  extraPorts,
-					ICCIDATCmd:  iccidATCmd,
-					NumberATCmd: numberATCmd,
-					SocketPath:  sockPath,
-				}, deps)
+				scanned, daemonRunning = ScanPorts(ctx, opts, deps)
 				if p.isAborted() || ctx.Err() != nil {
 					return nil, daemonRunning, p.abortError()
 				}
@@ -764,11 +771,11 @@ func runDeviceScanAndSelect(
 			dev.Port = sp.Port
 		}
 		dev.Connection = connStr
-		if iccidATCmd != "" {
-			dev.ICCIDATCmd = iccidATCmd
+		if opts.ICCIDATCmd != "" {
+			dev.ICCIDATCmd = opts.ICCIDATCmd
 		}
-		if numberATCmd != "" {
-			dev.NumberATCmd = numberATCmd
+		if opts.NumberATCmd != "" {
+			dev.NumberATCmd = opts.NumberATCmd
 		}
 		newDevices = append(newDevices, dev)
 		sp.Port = dev.Port
@@ -948,6 +955,16 @@ func runSIMProfilesStep(p *prompter, out io.Writer, cfg *config.Config, scanned 
 			if err != nil {
 				return err
 			}
+			if matchSIM(simCfg, sp) != "" {
+				simCfg.LastPort = sp.Port
+				for i := range existingSIMs {
+					if existingSIMs[i].LastPort == sp.Port {
+						existingSIMs[i].LastPort = ""
+					}
+				}
+			} else {
+				simCfg.LastPort = ""
+			}
 			registerSIM(simCfg)
 			newSIMs = append(newSIMs, simCfg)
 		}
@@ -1019,7 +1036,7 @@ func promptSingleSIM(
 	base config.SIMProfileConfig,
 	usedAliases, usedIDs, usedICCIDs, usedNumbers map[string]struct{},
 ) (config.SIMProfileConfig, error) {
-	var res config.SIMProfileConfig
+	res := config.SIMProfileConfig{LastPort: base.LastPort}
 
 	for {
 		iccid, err := p.askLineAllowClear("  SIM ICCID（19-20位序列号，可留空改用手机号匹配）", base.ICCID)

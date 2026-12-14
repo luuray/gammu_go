@@ -252,6 +252,7 @@ func (c *Config) ApplyDefaults() {
 		s.Label = strings.TrimSpace(s.Label)
 		s.ICCID = strings.ToUpper(strings.TrimSpace(s.ICCID))
 		s.PhoneNumber = strings.TrimSpace(s.PhoneNumber)
+		s.LastPort = strings.TrimSpace(s.LastPort)
 		aliases := s.AllAliases()
 		s.Aliases = aliases
 		if s.Alias == "" && len(aliases) > 0 {
