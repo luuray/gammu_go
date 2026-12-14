@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -198,17 +199,74 @@ type ScannedPort struct {
 	Recommended  bool   `json:"recommended"`
 	ProbeError   string `json:"probe_error,omitempty"`
 	node         worker.NodeIdentity
+	probe        probeSettings
 }
 
 // ScanOptions configures TTY port discovery and AT probing.
 type ScanOptions struct {
 	Connection  string
+	Devices     []config.DeviceConfig
 	ExtraPorts  []string
 	OnlyPorts   []string
 	ICCIDATCmd  string
 	NumberATCmd string
 	SocketPath  string
 	LiveSIM     bool
+}
+
+type probeSettings struct {
+	connection, iccidCmd, numberCmd string
+}
+
+func (opts ScanOptions) settings(d config.DeviceConfig) probeSettings {
+	s := probeSettings{d.Connection, d.ICCIDATCmd, d.NumberATCmd}
+	if conn := strings.TrimSpace(opts.Connection); conn != "" {
+		s.connection = conn
+	}
+	if s.connection == "" {
+		s.connection = "at115200"
+	}
+	if opts.ICCIDATCmd != "" {
+		s.iccidCmd = opts.ICCIDATCmd
+	}
+	if opts.NumberATCmd != "" {
+		s.numberCmd = opts.NumberATCmd
+	}
+	return s
+}
+
+// Try the port's own settings first. After a move the old path may be gone
+// or occupied by a different modem, so retry distinct configured profiles.
+func probeSerial(ctx context.Context, deps Dependencies, port string, preferred probeSettings, profiles []probeSettings) (gammu.ATPortProbeInfo, probeSettings, error) {
+	var best gammu.ATPortProbeInfo
+	used := preferred
+	for i, settings := range append([]probeSettings{preferred}, profiles...) {
+		if i > 0 && settings == preferred {
+			continue
+		}
+		if best.PhoneNumber != "" && (settings.iccidCmd == "" || settings.iccidCmd == used.iccidCmd) {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return best, used, err
+		}
+		info, err := deps.ProbePort(ctx, port, settings.connection, settings.iccidCmd, settings.numberCmd)
+		if err != nil {
+			if best.ATResponsive {
+				break
+			}
+			return info, settings, err
+		}
+		if info.ATResponsive {
+			if info.ICCID != "" || info.SIMState == "NOT_INSERTED" {
+				return info, settings, nil
+			}
+			if !best.ATResponsive || (best.PhoneNumber == "" && info.PhoneNumber != "") {
+				best, used = info, settings
+			}
+		}
+	}
+	return best, used, nil
 }
 
 // DiscoverLinuxSerialCandidates merges local TTYs, udev links and configured ports.
@@ -296,9 +354,14 @@ func serialCandidates(devDir string, ports []string, only bool) []PortCandidate 
 // (avoiding serial fd contention), probes free ports via AT commands, and flags duplicate
 // secondary AT ports sharing the same physical modem IMEI or SIM ICCID.
 func ScanPorts(ctx context.Context, opts ScanOptions, deps Dependencies) ([]ScannedPort, bool) {
-	conn := strings.TrimSpace(opts.Connection)
-	if conn == "" {
-		conn = "at115200"
+	byPort := make(map[string]probeSettings)
+	var profiles []probeSettings
+	for _, d := range opts.Devices {
+		s := opts.settings(d)
+		byPort[canonicalPortPath(d.Port)] = s
+		if !slices.Contains(profiles, s) {
+			profiles = append(profiles, s)
+		}
 	}
 
 	daemonByPort := make(map[string]control.DeviceDTO)
@@ -320,6 +383,9 @@ func ScanPorts(ctx context.Context, opts ScanOptions, deps Dependencies) ([]Scan
 		candidates = serialCandidates("/dev", opts.OnlyPorts, true)
 	} else {
 		extra := append([]string(nil), opts.ExtraPorts...)
+		for _, d := range opts.Devices {
+			extra = append(extra, d.Port)
+		}
 		for _, d := range daemonByPort {
 			extra = append(extra, d.Port)
 		}
@@ -338,6 +404,10 @@ func ScanPorts(ctx context.Context, opts ScanOptions, deps Dependencies) ([]Scan
 		}
 
 		canonKey := canonicalPortPath(cand.Port)
+		var known bool
+		if sp.probe, known = byPort[canonKey]; !known {
+			sp.probe = opts.settings(config.DeviceConfig{})
+		}
 		if opts.LiveSIM {
 			node, err := deps.InspectNode(cand.Port)
 			if err != nil {
@@ -374,7 +444,8 @@ func ScanPorts(ctx context.Context, opts ScanOptions, deps Dependencies) ([]Scan
 		}
 
 		sp.Source = "serial-at"
-		info, err := deps.ProbePort(ctx, cand.Port, conn, opts.ICCIDATCmd, opts.NumberATCmd)
+		info, settings, err := probeSerial(ctx, deps, cand.Port, sp.probe, profiles)
+		sp.probe = settings
 		if err != nil {
 			sp.ProbeError = err.Error()
 		} else {
@@ -467,7 +538,7 @@ func RunScanCLI(ctx context.Context, args []string, stdout, stderr io.Writer, ra
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	asJSON := fs.Bool("json", false, "output scan results as JSON")
-	conn := fs.String("connection", "at115200", "AT connection/baud string for probing (e.g. at115200)")
+	conn := fs.String("connection", "", "override per-device AT connection/baud (default: configured or at115200)")
 	portsFlag := fs.String("ports", "", "comma-separated TTY ports to probe (default: auto-discover)")
 	iccidCmd := fs.String("iccid-cmd", "", "optional custom AT command to query ICCID")
 	numberCmd := fs.String("number-cmd", "", "optional custom AT command to query subscriber phone number")
@@ -486,19 +557,17 @@ func RunScanCLI(ctx context.Context, args []string, stdout, stderr io.Writer, ra
 		}
 	}
 
-	var extraPorts []string
+	var devices []config.DeviceConfig
 	if strings.TrimSpace(*cfgFlag) != "" {
 		if cfg, err := config.LoadLenient(*cfgFlag); err == nil {
-			for _, d := range cfg.Devices {
-				extraPorts = append(extraPorts, d.Port)
-			}
+			devices = cfg.Devices
 		}
 	}
 
 	sockPath := control.DiscoverClientSocketPath(*sockFlag, *cfgFlag)
 	scanned, daemonRunning := ScanPorts(ctx, ScanOptions{
 		Connection:  *conn,
-		ExtraPorts:  extraPorts,
+		Devices:     devices,
 		OnlyPorts:   onlyPorts,
 		ICCIDATCmd:  *iccidCmd,
 		NumberATCmd: *numberCmd,

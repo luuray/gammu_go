@@ -331,7 +331,7 @@ func RunWizardCLI(
 	cfgFlag := fs.String("config", "", "target config.yaml path")
 	onlyFlag := fs.String("only", "", "optional section filter: all | sims | devices | rebind | mysql | telegram")
 	formatFlag := fs.String("format", "keep", "serial rebind link format: keep | by-path | by-id")
-	connFlag := fs.String("connection", "at115200", "default libgammu AT connection string")
+	connFlag := fs.String("connection", "", "override per-device AT connection/baud (default: configured or at115200)")
 	sockFlag := fs.String("socket", "", "optional running daemon control socket path")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -438,7 +438,7 @@ func RunWizardCLI(
 
 	// 4. TTY discovery & selection.
 	if mode == "rebind" {
-		opts := deviceScanOptions(cfg, *connFlag, sockPath)
+		opts := ScanOptions{Devices: cfg.Devices, Connection: *connFlag, SocketPath: sockPath}
 		checks, daemonRunning, err = runRebind(wizardCtx, p, stdout, cfg, opts, *formatFlag, deps)
 		if err != nil {
 			return handleWizardError(err, stderr)
@@ -602,26 +602,6 @@ func selectWizardMode(p *prompter, out io.Writer, onlyFlag string, hasRealConfig
 	}
 }
 
-func deviceScanOptions(cfg *config.Config, connection, socket string) ScanOptions {
-	if strings.TrimSpace(connection) == "" {
-		connection = "at115200"
-	}
-	if len(cfg.Devices) > 0 && cfg.Devices[0].Connection != "" {
-		connection = cfg.Devices[0].Connection
-	}
-	opts := ScanOptions{Connection: connection, SocketPath: socket}
-	for _, d := range cfg.Devices {
-		opts.ExtraPorts = append(opts.ExtraPorts, d.Port)
-		if opts.ICCIDATCmd == "" {
-			opts.ICCIDATCmd = d.ICCIDATCmd
-		}
-		if opts.NumberATCmd == "" {
-			opts.NumberATCmd = d.NumberATCmd
-		}
-	}
-	return opts
-}
-
 func runDeviceScanAndSelect(
 	ctx context.Context,
 	p *prompter,
@@ -633,12 +613,17 @@ func runDeviceScanAndSelect(
 ) ([]ScannedPort, bool, error) {
 	fmt.Fprintln(out, "\n--- 步骤 1：扫描 TTY 串口并探测 SIM 卡 ICCID ---")
 
-	opts := deviceScanOptions(cfg, defaultConn, sockPath)
-	connStr, err := p.askLine("libgammu 串口连接类型/波特率", opts.Connection)
+	if defaultConn == "" {
+		defaultConn = "auto"
+	}
+	connStr, err := p.askLine("libgammu 串口连接类型/波特率（auto 按设备配置，新端口先尝试 at115200）", defaultConn)
 	if err != nil {
 		return nil, false, err
 	}
-	opts.Connection = connStr
+	if strings.EqualFold(connStr, "auto") {
+		connStr = ""
+	}
+	opts := ScanOptions{Devices: cfg.Devices, Connection: connStr, SocketPath: sockPath}
 
 	fmt.Fprintln(out, "正在扫描本地串口并通过 AT 指令探测模组 IMEI / SIM ICCID / 本机号...")
 	scanned, daemonRunning := ScanPorts(ctx, opts, deps)
@@ -775,13 +760,11 @@ func runDeviceScanAndSelect(
 		case preference == "tty" || dev.Port == "":
 			dev.Port = sp.Port
 		}
-		dev.Connection = connStr
-		if opts.ICCIDATCmd != "" {
-			dev.ICCIDATCmd = opts.ICCIDATCmd
+		settings := sp.probe
+		if settings.connection == "" {
+			settings = opts.settings(dev)
 		}
-		if opts.NumberATCmd != "" {
-			dev.NumberATCmd = opts.NumberATCmd
-		}
+		dev.Connection, dev.ICCIDATCmd, dev.NumberATCmd = settings.connection, settings.iccidCmd, settings.numberCmd
 		newDevices = append(newDevices, dev)
 		sp.Port = dev.Port
 		selected = append(selected, sp.ScannedPort)
