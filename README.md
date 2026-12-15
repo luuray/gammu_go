@@ -98,6 +98,28 @@ cp config.example.yaml config.yaml
    ```
    重载规则：`sudo udevadm control --reload-rules && sudo udevadm trigger`
 
+### 关闭 WWAN，保留串口收发短信（可选）
+
+在目标 `devices` 条目中设置 `disable_wwan: true`（默认 `false`）。这会断开该 USB 模组在 Linux 上的数据网络，保留所有串口，不关闭蜂窝射频，也不修改模组固件配置。
+
+```yaml
+devices:
+  - port: "/dev/ttyUSB2"
+    disable_wwan: true
+```
+
+服务在串口连接、重连及每次心跳时，根据 TTY（含软链接）定位同一 USB 设备，只对下列网络驱动的接口写入 `authorized=0`。若同一模组配置了多个串口，任一串口开启即可。权限不足或发现不支持的网卡时记录警告，继续收发短信。
+
+**默认 systemd 用户需授权**：用 `lsusb` 查看模组的厂商和产品 ID，用 `lsusb -t` 核对驱动。将以下规则保存为 `/etc/udev/rules.d/90-gammu-wwan.rules`，把示例 `2c7c`、`0125` 换成实际值。这条规则只授予 `gammu-smsd` 写入匹配网络接口的权限。
+
+```udev
+ACTION=="bind", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ATTRS{idVendor}=="2c7c", ATTRS{idProduct}=="0125", DRIVER=="qmi_wwan|qmi_wwan_q|GobiNet|sierra_net|cdc_mbim|cdc_ncm|huawei_cdc_ncm|cdc_ether|rndis_host", RUN+="/bin/chown gammu-smsd /sys%p/authorized"
+```
+
+执行 `sudo udevadm control --reload-rules`，重新插拔模组后执行 `sudo systemctl restart gammu-smsd-go`。用 `ip link` 确认网卡消失，运行 `gammu-smsd-go devices` 检查串口在线状态。
+
+**恢复 WWAN**：将该模组所有串口的 `disable_wwan` 改为 `false`，重启服务后重新插拔模组。仅关闭配置或停止服务不会重新授权已禁用的接口。
+
 ### 更换 USB 插口后在线重新扫描
 
 USB Hub 重置、模组换插口或串口编号变化后，在服务运行时执行：
