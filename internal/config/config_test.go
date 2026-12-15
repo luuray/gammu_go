@@ -154,6 +154,15 @@ telegram:
 `,
 			wantErr: "unsupported telegram.proxy_url scheme",
 		},
+		{
+			name: "negative device alert debounce",
+			yaml: `
+devices: [{port: "/dev/ttyUSB0"}]
+mysql: {dsn: "u:p@tcp(127.0.0.1:3306)/db"}
+telegram: {enabled: false, device_alert_debounce: -1s}
+`,
+			wantErr: "telegram.device_alert_debounce",
+		},
 	}
 
 	for _, tc := range cases {
