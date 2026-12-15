@@ -1,6 +1,7 @@
 package wizard
 
 import (
+	"cmp"
 	"context"
 	"path/filepath"
 	"strings"
@@ -63,10 +64,10 @@ func scanUSB(ctx context.Context, slots []worker.USBSlot, rawDeps *Dependencies)
 			}
 			// Preserve custom udev names as well as standard serial links.
 			if err != nil || oldNode != port.node {
-				b.Port = port.Port
-				if link, err := rebindLink(port, old, "keep"); err == nil {
-					b.Port = link
-				}
+				// Keep the old link format when available, otherwise prefer
+				// the other stable link over a transient tty number.
+				link, _ := rebindLink(port, old, "keep")
+				b.Port = cmp.Or(link, port.ByPath, port.ByIDPath, port.Port)
 			}
 			opts.Devices[i].Port = b.Port
 			checks = append(checks, bindingCheck{port: port.Port, link: b.Port, node: port.node})
