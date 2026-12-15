@@ -24,7 +24,8 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadOnlyPaths=/etc/gammu-smsd-go
+# rescan atomically replaces config.yaml and backs up the previous version.
+ReadWritePaths=/etc/gammu-smsd-go
 
 StandardOutput=journal
 StandardError=journal

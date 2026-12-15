@@ -57,9 +57,9 @@ package-deb: package-deb-amd64 package-deb-arm64
 ## Install binary and systemd service on Linux host (requires sudo)
 install: build
 	install -m 0755 $(BIN_DIR)/$(BINARY) /usr/local/bin/$(BINARY)
-	install -d -m 0750 /etc/gammu-smsd-go
+	install -d -m 0750 -o gammu-smsd -g gammu-smsd /etc/gammu-smsd-go
 	@if [ ! -f /etc/gammu-smsd-go/config.yaml ]; then \
-		install -m 0640 config.example.yaml /etc/gammu-smsd-go/config.yaml; \
+		install -m 0640 -g gammu-smsd config.example.yaml /etc/gammu-smsd-go/config.yaml; \
 		echo "Installed example config to /etc/gammu-smsd-go/config.yaml (please edit before starting)"; \
 	fi
 	install -m 0644 deploy/gammu-smsd-go.service /etc/systemd/system/gammu-smsd-go.service

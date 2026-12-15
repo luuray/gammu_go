@@ -21,7 +21,8 @@ case "$1" in
         fi
 
         mkdir -p /etc/gammu-smsd-go
-        chown root:gammu-smsd /etc/gammu-smsd-go
+        # Atomic rescan saves need directory write access for the daemon only.
+        chown gammu-smsd:gammu-smsd /etc/gammu-smsd-go
         chmod 0750 /etc/gammu-smsd-go
 
         FIRST_CONFIG=0
