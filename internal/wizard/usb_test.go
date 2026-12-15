@@ -3,6 +3,7 @@ package wizard
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -16,10 +17,24 @@ import (
 func TestUSBRescanLegacyOfflinePool(t *testing.T) {
 	const a, b, c = "8986001234567890001", "8986001234567890002", "8986001234567890003"
 	cfg := &config.Config{
-		Devices: []config.DeviceConfig{{Port: "ttyUSB0"}, {Port: "ttyUSB1"}, {Port: "ttyUSB2", PhoneID: "main", Connection: "at9600"}},
-		SIMs:    []config.SIMProfileConfig{{ID: "main", ICCID: a}, {ID: "secondary", ICCID: b}},
+		Devices:  []config.DeviceConfig{{Port: "ttyUSB0"}, {Port: "ttyUSB1"}, {Port: "ttyUSB2", PhoneID: "main", Connection: "at9600"}},
+		SIMs:     []config.SIMProfileConfig{{ID: "main", ICCID: a}, {ID: "secondary", ICCID: b}},
+		MySQL:    config.MySQLConfig{DSN: "smsd@/test"},
+		Telegram: config.TelegramConfig{Enabled: new(bool)},
 	}
-	cfg.ApplyDefaults()
+	path := filepath.Join(t.TempDir(), "custom.yaml")
+	raw, err := config.MarshalCommentedYAML(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := config.NewBindingFile(path, cfg)
 	// The original paths have disappeared. Keep modem opens offline even
 	// after discovery to verify that a failed reconnect preserves the match.
 	mgr := worker.NewManager(cfg, nil, nil, nil, worker.WorkerOptions{
@@ -51,12 +66,16 @@ func TestUSBRescanLegacyOfflinePool(t *testing.T) {
 		return scanUSB(ctx, slots, known, deps)
 	}
 	for _, want := range [][]string{{"ttyUSB4", "ttyUSB6", "ttyUSB5"}, {"ttyUSB6", "ttyUSB4", "ttyUSB5"}} {
-		got, err := mgr.RescanUSB(ctx, scan, nil)
+		got, err := mgr.RescanUSB(ctx, scan, file.Save)
 		if err != nil {
 			t.Fatal(err)
 		}
+		reloaded, err := config.Load(path)
+		if err != nil || reloaded.SIMs[0].LastPort != want[2] || reloaded.SIMs[1].LastPort != want[1] {
+			t.Fatalf("incorrect persisted SIMs: %+v, %v", reloaded, err)
+		}
 		for i, port := range want {
-			if got[i].Skipped != "" || got[i].Port != port || mgr.Snapshots()[i].Port != port {
+			if got[i].Skipped != "" || got[i].Port != port || mgr.Snapshots()[i].Port != port || reloaded.Devices[i].Port != port {
 				t.Fatalf("want %v, got %+v", want, got)
 			}
 		}

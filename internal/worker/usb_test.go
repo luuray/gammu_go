@@ -81,7 +81,18 @@ func TestRescanUSBHandsOffPortsAndWakesOfflineWorker(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || mgr.Snapshots()[0].Port != "ttyUSB0" {
 		t.Fatalf("cancel changed bindings: %v", err)
 	}
-	if _, err := mgr.RescanUSB(ctx, plan, nil); err != nil {
+	_, err = mgr.RescanUSB(ctx, plan, func(context.Context, []USBBinding) error {
+		return os.ErrPermission
+	})
+	if !errors.Is(err, os.ErrPermission) || mgr.Snapshots()[0].Port != "ttyUSB0" || mgr.Snapshots()[2].Port != "ttyUSB2" {
+		t.Fatalf("failed save changed bindings: %v, %+v", err, mgr.Snapshots())
+	}
+	commitCtx, disconnect := context.WithCancel(ctx)
+	defer disconnect()
+	if _, err := mgr.RescanUSB(commitCtx, plan, func(context.Context, []USBBinding) error {
+		disconnect() // the client left after the atomic file replacement
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	waitUntil(t, time.Second, func() bool {

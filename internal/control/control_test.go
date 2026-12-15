@@ -79,7 +79,7 @@ func (f *fakeCtrl) DBHealth() store.DBHealthSnapshot         { return f.dbHealth
 func (f *fakeCtrl) DeviceSnapshots() []worker.DeviceStatusSnapshot { return f.snaps }
 func (f *fakeCtrl) RescanUSB(context.Context) ([]worker.USBBinding, error) {
 	return []worker.USBBinding{
-		{ICCID: "89860011112222333344", OldPort: "/dev/ttyUSB2", Port: "/dev/ttyUSB6"},
+		{ICCID: "89860011112222333344", OldPort: "/dev/ttyUSB2", Port: "/dev/ttyUSB6", Saved: true},
 		{OldPort: "/dev/ttyUSB0", Port: "/dev/ttyUSB0", Skipped: "未读到匹配的 ICCID"},
 	}, nil
 }
@@ -139,12 +139,12 @@ func TestUSBRescanCLI(t *testing.T) {
 		return RunCLI(t.Context(), args, nil, &out, &stderr, "test", ln.DialContext)
 	}
 	if code := run("usb", "rescan"); code != 0 || !strings.Contains(out.String(), "/dev/ttyUSB6") ||
-		!strings.Contains(out.String(), "跳过") {
+		!strings.Contains(out.String(), "跳过") || !strings.Contains(out.String(), "配置已保存") {
 		t.Fatalf("usb rescan exit=%d: %s %s", code, out.String(), stderr.String())
 	}
 	var got []worker.USBBinding
 	if code := run("-json", "rescan"); code != 0 || json.Unmarshal(out.Bytes(), &got) != nil ||
-		len(got) != 2 || got[0].OldPort != "/dev/ttyUSB2" || got[1].Skipped == "" {
+		len(got) != 2 || got[0].OldPort != "/dev/ttyUSB2" || !got[0].Saved || got[1].Skipped == "" {
 		t.Fatalf("rescan json exit=%d: %s %s", code, out.String(), stderr.String())
 	}
 	if code := run("usb", "rescan", "unexpected"); code != 2 {
