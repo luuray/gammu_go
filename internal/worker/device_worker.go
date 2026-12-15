@@ -83,6 +83,7 @@ type workerSendResp struct {
 
 type probeJob struct {
 	ctx  context.Context
+	port string
 	resp chan probeResult
 }
 
@@ -114,6 +115,7 @@ type DeviceWorker struct {
 	factory       gammu.ModemFactory
 	store         store.Store
 	logger        *slog.Logger
+	baseLogger    *slog.Logger
 	opts          WorkerOptions
 	nodeInspector NodeInspector
 	resolver      *SIMResolver
@@ -124,6 +126,7 @@ type DeviceWorker struct {
 	bootDoneCh   chan struct{}
 	sendCh       chan workerSendJob
 	probeCh      chan probeJob
+	usbCh        chan usbRequest
 
 	statusMu sync.RWMutex
 	status   DeviceStatusSnapshot
@@ -132,6 +135,9 @@ type DeviceWorker struct {
 
 	// Single-goroutine runtime state (only accessed inside Run).
 	modem              gammu.Modem
+	usbICCID           string
+	usbConflict        bool
+	usbDecision        <-chan usbDecision
 	connectedNode      NodeIdentity
 	lastIMEI           string
 	activeSIM          ResolvedSIM
@@ -184,6 +190,7 @@ func NewDeviceWorker(
 		factory:       factory,
 		store:         st,
 		logger:        logger.With("slot", slotID, "port", cfg.Port),
+		baseLogger:    logger,
 		opts:          opts,
 		nodeInspector: inspector,
 		resolver:      resolver,
@@ -192,6 +199,7 @@ func NewDeviceWorker(
 		bootDoneCh:    make(chan struct{}),
 		sendCh:        make(chan workerSendJob, 8),
 		probeCh:       make(chan probeJob),
+		usbCh:         make(chan usbRequest),
 		backoff:       cfg.ReconnectBackoff,
 		activeSIM: ResolvedSIM{
 			EffectiveID:  slotID,
@@ -324,6 +332,11 @@ func (w *DeviceWorker) Run(ctx context.Context) {
 		}
 
 		if w.modem == nil {
+			// No reconnect may race a probe on a free port or a port swap.
+			if w.usbDecision != nil {
+				w.applyUSB(<-w.usbDecision)
+				continue
+			}
 			if err := w.tryConnect(ctx); err != nil {
 				w.markBootAttemptDone()
 				if !w.sleepBackoff(ctx) {
@@ -475,9 +488,17 @@ func (w *DeviceWorker) runConnectedLoop(ctx context.Context) {
 	defer w.drainQueuedSendJobs("串口连接已断开，发送任务已中止")
 
 	for w.modem != nil {
+		requests := w.usbCh
+		if w.usbDecision != nil {
+			requests = nil
+		}
 		select {
 		case <-ctx.Done():
 			return
+		case req := <-requests:
+			w.prepareUSB(ctx, req)
+		case decision := <-w.usbDecision:
+			w.applyUSB(decision)
 		case job := <-w.probeCh:
 			w.executeProbe(ctx, job)
 		case job := <-w.sendCh:
@@ -503,6 +524,10 @@ func (w *DeviceWorker) runConnectedLoop(ctx context.Context) {
 // executeProbe runs on the same thread as polling and sending. Only values
 // read from the modem can be used as evidence for a new serial binding.
 func (w *DeviceWorker) executeProbe(ctx context.Context, job probeJob) {
+	if job.port != w.cfg.Port {
+		job.resp <- probeResult{err: errors.New("读卡前串口绑定已变更")}
+		return
+	}
 	if !w.verifyDeviceNode(ctx) {
 		job.resp <- probeResult{err: errors.New("读卡前串口设备已变更")}
 		return
@@ -947,6 +972,9 @@ func (w *DeviceWorker) sleepBackoff(ctx context.Context) bool {
 	select {
 	case <-ctx.Done():
 		return false
+	case req := <-w.usbCh:
+		w.prepareUSB(ctx, req)
+		return true
 	case <-timer.C:
 		next := w.backoff * 2
 		if next > w.cfg.MaxReconnectBackoff {

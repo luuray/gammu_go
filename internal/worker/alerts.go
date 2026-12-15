@@ -79,7 +79,7 @@ func (w *DeviceWorker) enqueueState(ctx context.Context, state DeviceState, reco
 		return false
 	}
 	if _, err := w.store.EnqueueDeviceAlert(ctx, record); err != nil {
-		w.logger.Warn("enqueue TTY state alert failed", "state", state, "error", err)
+		w.baseLogger.Warn("enqueue TTY state alert failed", "port", record.DevicePort, "state", state, "error", err)
 		return false
 	}
 	if state == StateOffline {

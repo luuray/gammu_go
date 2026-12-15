@@ -29,7 +29,9 @@ type Manager struct {
 	now                 func() time.Time
 	startedAt           time.Time
 
-	wg sync.WaitGroup
+	wg       sync.WaitGroup
+	runCtx   context.Context
+	rescanMu sync.Mutex
 }
 
 // NewManager creates a Manager with one DeviceWorker per configured TTY port and a shared SIMResolver.
@@ -57,7 +59,18 @@ func NewManager(
 
 	workers := make([]*DeviceWorker, 0, len(cfg.Devices))
 	for _, devCfg := range cfg.Devices {
-		workers = append(workers, NewDeviceWorker(devCfg, factory, st, logger, opts))
+		w := NewDeviceWorker(devCfg, factory, st, logger, opts)
+		// Keep the original association across subsequent path changes. Older
+		// multi-device configurations have no guaranteed SIM list ordering.
+		matched := false
+		for _, sim := range cfg.SIMs {
+			if sim.LastPort == devCfg.Port || (len(cfg.Devices) == 1 && len(cfg.SIMs) == 1) {
+				w.usbConflict = matched
+				matched = true
+				w.usbICCID = config.CanonicalICCID(sim.ICCID)
+			}
+		}
+		workers = append(workers, w)
 	}
 
 	return &Manager{
@@ -95,13 +108,14 @@ func (m *Manager) StartedAt() time.Time {
 // ProbeSIM targets an exact configured port, never an alias or a cached SIM ID.
 func (m *Manager) ProbeSIM(ctx context.Context, port string) (gammu.SIMIdentity, error) {
 	for _, w := range m.workers {
-		if w.cfg.Port != port {
+		snap := w.Snapshot()
+		if snap.Port != port {
 			continue
 		}
-		if w.Snapshot().State != StateOnline {
+		if snap.State != StateOnline {
 			return gammu.SIMIdentity{}, fmt.Errorf("串口 %s 不在线", port)
 		}
-		job := probeJob{ctx: ctx, resp: make(chan probeResult, 1)}
+		job := probeJob{ctx: ctx, port: port, resp: make(chan probeResult, 1)}
 		select {
 		case <-ctx.Done():
 			return gammu.SIMIdentity{}, ctx.Err()
@@ -330,6 +344,7 @@ func (m *Manager) BindSIMAlias(ctx context.Context, selector, alias, label strin
 
 // Start launches all TTY workers concurrently and spawns a non-blocking startup health summary monitor.
 func (m *Manager) Start(ctx context.Context) {
+	m.runCtx = ctx
 	for _, w := range m.workers {
 		m.wg.Add(1)
 		go func(dw *DeviceWorker) {
