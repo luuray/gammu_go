@@ -58,13 +58,14 @@ sims:
     label: "移动主卡"
     iccid: "89860011112222333344"   # 自动忽略大小写与第 20 位 F 填充差异
     phone_number: "+8613800138000"  # 若 SIM 卡芯片未写入本机号(AT+CNUM为空)，自动补充此号码
-    # last_port: "/dev/ttyUSB0"      # 向导记录的原设备路径，仅供 rebind 按 ICCID / 本机号码重绑定时使用
+    last_port: "/dev/ttyUSB0"       # 与上方 devices[].port 一致，供 usb rescan 和 rebind 定位原设备
 
   - id: "cucc_sub"
     alias: "lt1"
     label: "联通副卡"
     iccid: "89860155556666777788"
     phone_number: "+8618600186000"
+    last_port: "/dev/ttyUSB2"
 
 mysql:
   # 兼容原版 gammu-smsd MySQL 数据库（gammu / inbox / phones 表）
