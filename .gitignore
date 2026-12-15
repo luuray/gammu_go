@@ -14,6 +14,8 @@ coverage.*
 
 # Sensitive runtime configurations (keep example templates tracked)
 config.yaml
+*.yaml.bak.*
+.config.yaml.tmp.*
 config.local.yaml
 *.local.yaml
 .env

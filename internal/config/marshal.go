@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -155,26 +156,28 @@ func MarshalCommentedYAML(cfg *Config) ([]byte, error) {
 	return out, nil
 }
 
-// WriteFileAtomic writes data to path atomically with 0640 permissions, optionally creating
-// a timestamped backup of an existing file and preserving ownership (e.g. root:gammu-smsd).
+// WriteFileAtomic writes data atomically with at most 0640 permissions, optionally
+// backing up the original and preserving ownership where permitted.
 func WriteFileAtomic(path string, data []byte, createBackup bool) (string, error) {
+	return writeFileAtomic(path, data, createBackup, nil)
+}
+
+func writeFileAtomic(path string, data []byte, createBackup bool, expected []byte) (string, error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return "", fmt.Errorf("create config directory %q: %w", dir, err)
 	}
 
-	var backupPath string
 	origInfo, statErr := os.Stat(path)
-	if statErr == nil && createBackup {
-		backupPath = fmt.Sprintf("%s.bak.%s", path, time.Now().Format("20060102-150405"))
-		if origBytes, readErr := os.ReadFile(path); readErr == nil {
-			if writeErr := os.WriteFile(backupPath, origBytes, 0o640); writeErr != nil {
-				return "", fmt.Errorf("write backup file %q: %w", backupPath, writeErr)
-			}
-			preserveOwnership(backupPath, origInfo, dir)
-		}
+	if statErr != nil && (!os.IsNotExist(statErr) || expected != nil) {
+		return "", statErr
+	}
+	mode := os.FileMode(0o640)
+	if origInfo != nil && origInfo.Mode().Perm()&0o040 == 0 {
+		mode = 0o600
 	}
 
+	var backupPath string
 	tmp, err := os.CreateTemp(dir, ".config.yaml.tmp.*")
 	if err != nil {
 		return backupPath, fmt.Errorf("create temp config file in %q: %w", dir, err)
@@ -191,7 +194,7 @@ func WriteFileAtomic(path string, data []byte, createBackup bool) (string, error
 		_ = tmp.Close()
 		return backupPath, fmt.Errorf("write temp config file: %w", err)
 	}
-	if err := tmp.Chmod(0o640); err != nil {
+	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
 		return backupPath, fmt.Errorf("chmod temp config file: %w", err)
 	}
@@ -204,6 +207,28 @@ func WriteFileAtomic(path string, data []byte, createBackup bool) (string, error
 	}
 
 	preserveOwnership(tmpPath, origInfo, dir)
+
+	if origInfo != nil && createBackup {
+		origBytes, err := os.ReadFile(path)
+		if err != nil {
+			return "", err
+		}
+		if expected != nil && !bytes.Equal(origBytes, expected) {
+			return "", fmt.Errorf("配置文件在保存前已被修改，请重试")
+		}
+		backupPath = fmt.Sprintf("%s.bak.%s", path, time.Now().Format("20060102-150405.000000000"))
+		backup, err := os.OpenFile(backupPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+		if err != nil {
+			return "", fmt.Errorf("create config backup: %w", err)
+		}
+		_, writeErr := backup.Write(origBytes)
+		closeErr := backup.Close()
+		if writeErr != nil || closeErr != nil {
+			_ = os.Remove(backupPath)
+			return "", fmt.Errorf("write config backup: %w", errors.Join(writeErr, closeErr))
+		}
+		preserveOwnership(backupPath, origInfo, dir)
+	}
 
 	if err := os.Rename(tmpPath, path); err != nil {
 		return backupPath, fmt.Errorf("replace config file %q: %w", path, err)
