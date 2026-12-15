@@ -5,11 +5,92 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luuray/gammu_go/internal/config"
 	"github.com/luuray/gammu_go/internal/gammu"
+	"github.com/luuray/gammu_go/internal/store"
 	"github.com/luuray/gammu_go/internal/worker"
 )
+
+func TestUSBRescanLegacyOfflinePool(t *testing.T) {
+	const a, b, c = "8986001234567890001", "8986001234567890002", "8986001234567890003"
+	cfg := &config.Config{
+		Devices: []config.DeviceConfig{{Port: "ttyUSB0"}, {Port: "ttyUSB1"}, {Port: "ttyUSB2", PhoneID: "main", Connection: "at9600"}},
+		SIMs:    []config.SIMProfileConfig{{ID: "main", ICCID: a}, {ID: "secondary", ICCID: b}},
+	}
+	cfg.ApplyDefaults()
+	// The original paths have disappeared. Keep modem opens offline even
+	// after discovery to verify that a failed reconnect preserves the match.
+	mgr := worker.NewManager(cfg, nil, nil, nil, worker.WorkerOptions{
+		NodeInspector: func(string) (worker.NodeIdentity, error) { return worker.NodeIdentity{}, os.ErrNotExist },
+		SIMResolver: worker.NewSIMResolver(cfg.SIMs, []store.SIMAliasRecord{
+			{SIMKey: "iccid:" + c, Alias: "third", ICCID: c},
+		}),
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer mgr.Wait()
+	defer cancel()
+	mgr.Start(ctx)
+	ids := map[string]string{"ttyUSB3": "8986001234567890999", "ttyUSB4": c, "ttyUSB5": a + "F", "ttyUSB6": b}
+	deps := &Dependencies{
+		DiscoverCandidates: func([]string) []PortCandidate {
+			return []PortCandidate{{Port: "ttyUSB3"}, {Port: "ttyUSB4"}, {Port: "ttyUSB5"}, {Port: "ttyUSB6"}}
+		},
+		InspectNode: func(port string) (worker.NodeIdentity, error) {
+			if ids[port] == "" {
+				return worker.NodeIdentity{}, os.ErrNotExist
+			}
+			return worker.NodeIdentity{Ino: uint64(port[len(port)-1])}, nil
+		},
+		ProbePort: func(_ context.Context, port, _, _, _ string) (gammu.ATPortProbeInfo, error) {
+			return gammu.ATPortProbeInfo{ATResponsive: true, ICCID: ids[port]}, nil
+		},
+	}
+	scan := func(ctx context.Context, slots []worker.USBSlot, known map[string]bool) ([]worker.USBBinding, error) {
+		return scanUSB(ctx, slots, known, deps)
+	}
+	for _, want := range [][]string{{"ttyUSB4", "ttyUSB6", "ttyUSB5"}, {"ttyUSB6", "ttyUSB4", "ttyUSB5"}} {
+		got, err := mgr.RescanUSB(ctx, scan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, port := range want {
+			if got[i].Skipped != "" || got[i].Port != port || mgr.Snapshots()[i].Port != port {
+				t.Fatalf("want %v, got %+v", want, got)
+			}
+		}
+		ids["ttyUSB4"], ids["ttyUSB6"] = ids["ttyUSB6"], ids["ttyUSB4"]
+	}
+}
+
+func TestLegacyUSBSlotsReserveKnownCardsAndRejectAmbiguity(t *testing.T) {
+	const a, b = "8986001234567890001", "8986001234567890002"
+	n1, n2 := worker.NodeIdentity{Ino: 1}, worker.NodeIdentity{Ino: 2}
+	ports := []ScannedPort{{node: n1, ATResponsive: true, ICCID: a}, {node: n2, ATResponsive: true, ICCID: b}}
+	known := map[string]bool{a: true, b: true}
+	slots := []worker.USBSlot{
+		{Device: config.DeviceConfig{Port: "ttyUSB0"}, LastICCID: a, LiveICCID: a, OwnedNode: &n1},
+		{Device: config.DeviceConfig{Port: "ttyUSB1"}, ExpectedICCID: a},
+	}
+	missing := func(string) (worker.NodeIdentity, error) { return worker.NodeIdentity{}, os.ErrNotExist }
+	got := matchUSBSlots(slots, ports, known, missing)
+	if got[0].ICCID != b || got[1].ICCID != a {
+		t.Fatalf("startup reading stole an explicit association: %+v", got)
+	}
+	slots[0] = worker.USBSlot{Device: config.DeviceConfig{Port: "ttyUSB0", Connection: "at9600"}}
+	slots[1].ExpectedICCID = ""
+	got = matchUSBSlots(slots, ports, known, missing)
+	if got[0].Skipped == "" || got[1].Skipped == "" {
+		t.Fatalf("assigned cards to non-equivalent devices: %+v", got)
+	}
+	if got := matchUSBSlots(slots[:1], ports, known, missing); got[0].Skipped == "" {
+		t.Fatalf("guessed one of two known cards: %+v", got)
+	}
+	if got := matchUSBSlots(slots[:1], ports, nil, missing); got[0].Skipped == "" {
+		t.Fatalf("assigned an unknown SIM to an offline device: %+v", got)
+	}
+}
 
 func TestUSBRescanSwapsOwnedPortsAndFindsMovedInterface(t *testing.T) {
 	const (
