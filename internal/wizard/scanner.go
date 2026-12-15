@@ -212,6 +212,8 @@ type ScanOptions struct {
 	NumberATCmd string
 	SocketPath  string
 	LiveSIM     bool
+	// Non-nil for in-process USB rescans. Values are fresh worker reads.
+	usbOwned map[worker.NodeIdentity]string
 }
 
 type probeSettings struct {
@@ -397,6 +399,9 @@ func ScanPorts(ctx context.Context, opts ScanOptions, deps Dependencies) ([]Scan
 		if ctx.Err() != nil {
 			break
 		}
+		if opts.usbOwned != nil && !isUSBSerial(cand) {
+			continue
+		}
 		sp := ScannedPort{
 			Port:     cand.Port,
 			ByIDPath: cand.ByIDPath,
@@ -416,6 +421,11 @@ func ScanPorts(ctx context.Context, opts ScanOptions, deps Dependencies) ([]Scan
 				continue
 			}
 			sp.node = node
+			if iccid, owned := opts.usbOwned[node]; owned {
+				sp.Source, sp.ICCID, sp.ATResponsive = "daemon", iccid, iccid != ""
+				results = append(results, sp)
+				continue
+			}
 		}
 		if d, ok := daemonByPort[canonKey]; ok && d.State == "online" {
 			sp.Source = "daemon"
