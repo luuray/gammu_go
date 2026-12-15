@@ -103,18 +103,19 @@ cp config.example.yaml config.yaml
 USB Hub 重置、模组换插口或串口编号变化后，在服务运行时执行：
 
 ```bash
-gammu-smsd-go usb rescan        # 简写：gammu-smsd-go rescan
-gammu-smsd-go devices           # 确认新接口已上线
+gammu-smsd-go rescan
 ```
 
-也可在 Telegram 发送 `/rescan`。守护进程实时读卡，并探测新出现的 USB 串口。扫描结果列出每个设备的 ICCID、原路径、新路径和跳过原因。切换后自动重连，**无需重启，仅本次运行有效**。要保存到 `config.yaml`，请使用下方的 `rebind`。
+也可在 Telegram 发送 `/rescan`。守护进程实时读卡，按 ICCID 匹配 USB 接口，**自动保存配置并重连，无需重启**。用 `gammu-smsd-go devices` 或 `/devices` 查看连接状态。
+
+`rescan` 更新服务启动时 `-config` 指定的文件（通常为 `/etc/gammu-smsd-go/config.yaml`）中的 `devices[].port` 和已有 ICCID 档案的 `sims[].last_port`。即使串口没变，也会补齐缺失的 `last_port`。仅在有变更时备份原文件到同目录的 `config.yaml.bak.<时间戳>` 并原子替换。若保存失败或磁盘上的设备、SIM 配置已被手动修改，服务会取消本次切换。只查看探测结果请用 `gammu-smsd-go scan`。
 
 - **`last_port` 可选**：优先使用 `sims[].last_port` 与 `devices[].port` 的对应关系。未填写时，可通过相同的 `devices[].phone_id` 和 `sims[].id` 关联，或沿用串口上次实际读到的 ICCID。
 - **旧配置的原串口已离线**：即使服务启动后从未连上原串口，扫描也会把新接口读到的 ICCID 与 `sims[].iccid` 和已加载的 MySQL 别名记录匹配。已关联的卡优先，剩下的已知卡自动分配给参数相同的空闲设备。若设备参数不同或候选卡多于空闲设备，请为需要指定的卡补充 `last_port`，值填配置中的原路径，重启服务加载配置后再扫描。
 - **选择接口**：仅按完整 ICCID 匹配，兼容第 20 位 `F` 填充。多个 AT 口读到同一卡时，优先保留原端口，其次选择唯一符合原 USB 接口号的端口。仍有歧义或未读到匹配卡时保留原路径。若最终两个设备指向同一节点，或扫描中目标节点已变化，则取消整次切换。
-- **脚本调用**：`gammu-smsd-go usb rescan -json` 或通过本地控制 socket 调用 `POST /v1/usb/rescan`。返回数组中的 `old_port` 和 `port` 分别为切换前后的路径，跳过时附带 `skipped` 原因。
+- **脚本调用**：`gammu-smsd-go rescan -json` 或通过本地控制 socket 调用 `POST /v1/rescan`。`old_port` 和 `port` 分别为切换前后的路径，`saved: true` 表示该项已写入配置，跳过时附带 `skipped` 原因。旧命令 `usb rescan` 和接口 `/v1/usb/rescan` 仍可使用，也会自动保存。
 
-### 持久化重绑定串口
+### 手动选择串口软链接（可选）
 
 ```bash
 sudo gammu-smsd-go rebind -config /etc/gammu-smsd-go/config.yaml
@@ -126,7 +127,7 @@ sudo gammu-smsd-go rebind -format by-path  # 或 -format by-id
 
 扫描时优先按完整 ICCID 查找 SIM，缺少 ICCID 时按本机号码匹配。双方 ICCID 不一致时不会仅凭号码重绑。
 
-向导将 SIM 上次对应的 `devices[].port` 记在 `sims[].last_port`，供 `rebind` 和 `usb rescan` 使用。旧配置缺少该记录且有多张卡或多个串口时，请按提示选择每张卡原来的设备编号。原设备的轮询参数、标签等随该卡保留。
+向导将 SIM 上次对应的 `devices[].port` 记在 `sims[].last_port`，供 `rebind` 和 `rescan` 使用。旧配置缺少该记录且有多张卡或多个串口时，请按提示选择每张卡原来的设备编号。原设备的轮询参数、标签等随该卡保留。
 
 - **在线串口**：`rebind` 通过本地控制接口让守护进程在串口工作线程中实时读取 SIM。读卡失败或旧版服务缺少该接口时，跳过该串口，不使用缓存。升级后请先重启服务再重绑。
 - **空闲串口**：`scan -config …`、`wizard` 和 `rebind` 优先使用对应设备的波特率及自定义 AT 指令。新端口先尝试 `at115200`，找不到身份时再尝试配置中的其他组合。可用 `-connection at9600` 等显式覆盖探测波特率。
@@ -140,7 +141,7 @@ sudo gammu-smsd-go rebind -format by-path  # 或 -format by-id
 
 ```bash
 # 创建专用运行用户并加入串口访问组（Debian/Ubuntu 为 dialout，RHEL 为 uucp）
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin gammu-smsd
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin gammu-smsd
 sudo usermod -aG dialout gammu-smsd
 
 # 安装二进制、配置模板与 systemd 单元
@@ -148,8 +149,6 @@ sudo make install
 
 # 编辑真实配置（数据库 DSN、TTY 路径、Telegram Bot Token & Chat ID）
 sudo vim /etc/gammu-smsd-go/config.yaml
-sudo chown -R root:gammu-smsd /etc/gammu-smsd-go
-sudo chmod 640 /etc/gammu-smsd-go/config.yaml
 
 # 启动并设置开机自启
 sudo systemctl enable --now gammu-smsd-go
@@ -157,6 +156,8 @@ sudo systemctl enable --now gammu-smsd-go
 # 查看实时日志
 sudo journalctl -u gammu-smsd-go -f
 ```
+
+**从旧版本升级**：更新 `.deb` 或重新运行 `sudo make install`，同时更新 systemd 单元与目录权限。手动安装后执行 `sudo systemctl restart gammu-smsd-go`。服务账号 `gammu-smsd` 需要对配置所在目录有写权限，才能创建备份和原子替换文件。使用自定义目录时，请同步调整 systemd 的 `ReadWritePaths`；容器部署时需挂载可写的配置目录。
 
 ---
 
@@ -168,7 +169,7 @@ sudo journalctl -u gammu-smsd-go -f
 | --- | --- | --- |
 | `/status` | 查看服务版本、运行时长、MySQL 入库模式、推送队列统计，以及每个 TTY 串口当前 SIM 卡的别名、本机号、ICCID、IMEI、信号与异常原因 | `/status` |
 | `/devices` | 查看当前所有 SIM 卡的快捷别名、本机号、ICCID 与实际挂载的物理串口 | `/devices` |
-| `/rescan` | 实时扫描 USB 串口，按完整 ICCID 自动切换接口并返回新旧路径 | `/rescan` |
+| `/rescan` | 按 ICCID 匹配 USB 串口，自动保存配置并切换接口 | `/rescan` |
 | `/send <卡标识> <号码> <内容>` | 支持按 **SIM 别名 / SIM ID / 本机号 / ICCID / 唯一尾号(>=4位) / 当前端口** 动态定位目标卡所在 TTY 发送短信（支持中文长短信与多行正文，发信前二次校验 ICCID 防串卡），并归档至 Gammu `sentitems` 表 | `/send yd1 +8613800138000 您好，测试短信` |
 | `/alias <卡标识/端口> <新别名> [备注]` | 为指定 SIM 卡动态绑定或修改快捷别名（持久化到 MySQL `telegram_sim_aliases` 表，重启及 TTY 顺序变化后依然生效） | `/alias /dev/ttyUSB0 yd1 移动主卡` |
 | `/setcommand` | 通过 `setMyCommands` 重新注册机器人的默认命令菜单，无需重启服务。也支持 `/setcommands` | `/setcommand` |
@@ -258,7 +259,7 @@ gammu-smsd-go status -json
 # 2. 列出当前 TTY 物理端口与 SIM 卡（别名、SIM ID、本机号、ICCID、运营商、信号、IMEI）的实时映射关系
 gammu-smsd-go devices          # 等价别名: ttys / sims / list
 gammu-smsd-go devices -json
-gammu-smsd-go usb rescan       # 按 ICCID 在线重新匹配 USB 串口，支持 -json
+gammu-smsd-go rescan           # 按 ICCID 自动匹配 USB 串口并保存配置，支持 -json
 
 # 3. 使用指定 SIM 卡发送短信（支持按别名 / SIM ID / 本机号 / ICCID / 唯一尾号 / 端口动态路由）
 gammu-smsd-go send yd1 +8613800138000 "服务器巡检正常"
