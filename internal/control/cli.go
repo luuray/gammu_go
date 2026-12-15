@@ -15,7 +15,7 @@ import (
 // IsCLISubcommand reports whether arg invokes a CLI client subcommand instead of the daemon.
 func IsCLISubcommand(arg string) bool {
 	switch strings.ToLower(strings.TrimSpace(arg)) {
-	case "status", "devices", "ttys", "sims", "list", "send", "alias", "version", "help":
+	case "status", "devices", "ttys", "sims", "list", "usb", "rescan", "send", "alias", "version", "help":
 		return true
 	default:
 		return false
@@ -96,6 +96,15 @@ func RunCLI(
 		return runStatusCLI(ctx, subArgs, globalSocket, globalConfig, globalJSON, stdout, stderr, dialOverride)
 	case "devices", "ttys", "sims", "list":
 		return runDevicesCLI(ctx, subArgs, globalSocket, globalConfig, globalJSON, stdout, stderr, dialOverride)
+	case "usb":
+		if len(subArgs) == 0 || !strings.EqualFold(subArgs[0], "rescan") {
+			fmt.Fprintln(stderr, "用法: gammu-smsd-go usb rescan [-json] [-socket <path>]")
+			return 2
+		}
+		subArgs = subArgs[1:]
+		fallthrough
+	case "rescan":
+		return runRescanCLI(ctx, subArgs, globalSocket, globalConfig, globalJSON, stdout, stderr, dialOverride)
 	case "send":
 		return runSendCLI(ctx, subArgs, globalSocket, globalConfig, globalJSON, stdin, stdout, stderr, dialOverride)
 	case "alias":
@@ -174,6 +183,46 @@ func runDevicesCLI(ctx context.Context, args []string, gSocket, gConfig string, 
 	}
 
 	renderDeviceTable(stdout, devices, false)
+	return 0
+}
+
+func runRescanCLI(ctx context.Context, args []string, gSocket, gConfig string, gJSON bool, stdout, stderr io.Writer, dialOverride DialFunc) int {
+	fs := flag.NewFlagSet("usb rescan", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	sock := fs.String("socket", gSocket, "path to daemon control unix socket")
+	cfgPath := fs.String("config", gConfig, "optional config.yaml path to read control_socket")
+	asJSON := fs.Bool("json", gJSON, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fs.Usage()
+		return 2
+	}
+	client := NewClient(DiscoverClientSocketPath(*sock, *cfgPath), dialOverride)
+	bindings, err := client.RescanUSB(ctx)
+	if err != nil {
+		fmt.Fprintf(stderr, "USB 扫描失败：%v\n", err)
+		return 1
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, stderr, bindings)
+	}
+	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "ICCID\tOLD_PORT\tPORT\tRESULT")
+	for _, b := range bindings {
+		result := "已匹配"
+		if b.Skipped != "" {
+			result = "跳过：" + b.Skipped
+		} else if b.Port != b.OldPort {
+			result = "已切换，正在重连"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", dash(b.ICCID), b.OldPort, b.Port, result)
+	}
+	_ = tw.Flush()
 	return 0
 }
 
@@ -410,6 +459,9 @@ func printCLIHelp(w io.Writer) {
 
   gammu-smsd-go devices [-json] [-socket <path>]   (别名: ttys, sims, list)
       列出当前每个 TTY 物理端口与 SIM 卡（别名、SIM ID、本机号、ICCID、IMEI）的实时映射关系
+
+  gammu-smsd-go usb rescan [-json] [-socket <path>]   (别名: rescan)
+      重新扫描 USB 串口，按完整 ICCID 自动切换运行中的接口，仅本次服务运行有效
 
   gammu-smsd-go send <卡标识> <收件人号码> <短信内容>
   gammu-smsd-go send -from <卡标识> -to <收件人号码> -text <短信内容> [-json]

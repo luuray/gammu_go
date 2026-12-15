@@ -77,6 +77,12 @@ func (f *fakeCtrl) Version() string                          { return f.version 
 func (f *fakeCtrl) InboxStorageMode() string                 { return f.inboxMode }
 func (f *fakeCtrl) DBHealth() store.DBHealthSnapshot         { return f.dbHealth }
 func (f *fakeCtrl) DeviceSnapshots() []worker.DeviceStatusSnapshot { return f.snaps }
+func (f *fakeCtrl) RescanUSB(context.Context) ([]worker.USBBinding, error) {
+	return []worker.USBBinding{
+		{ICCID: "89860011112222333344", OldPort: "/dev/ttyUSB2", Port: "/dev/ttyUSB6"},
+		{OldPort: "/dev/ttyUSB0", Port: "/dev/ttyUSB0", Skipped: "未读到匹配的 ICCID"},
+	}, nil
+}
 func (f *fakeCtrl) ProbeSIM(_ context.Context, port string) (gammu.SIMIdentity, error) {
 	if port != "/dev/serial/by-path/usb-0:2:1.0+1" {
 		return gammu.SIMIdentity{}, errors.New("unknown port")

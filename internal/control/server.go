@@ -30,6 +30,7 @@ type Controller interface {
 	DBHealth() store.DBHealthSnapshot
 	DeviceSnapshots() []worker.DeviceStatusSnapshot
 	ProbeSIM(ctx context.Context, port string) (gammu.SIMIdentity, error)
+	RescanUSB(ctx context.Context) ([]worker.USBBinding, error)
 	QueueStats(ctx context.Context) (store.QueueStats, error)
 	SendSMS(ctx context.Context, selector, recipient, text, creatorID string) (worker.SendSMSOutcome, error)
 	BindSIMAlias(ctx context.Context, selector, alias, label string) (worker.ResolvedSIM, string, error)
@@ -121,6 +122,7 @@ func NewServer(ctrl Controller, socketPath string, logger *slog.Logger) *Server 
 	mux.HandleFunc("/v1/status", s.handleStatus)
 	mux.HandleFunc("/v1/devices", s.handleDevices)
 	mux.HandleFunc("POST /v1/probe-sim", s.handleProbeSIM)
+	mux.HandleFunc("POST /v1/usb/rescan", s.handleRescanUSB)
 	mux.HandleFunc("/v1/send", s.handleSend)
 	mux.HandleFunc("/v1/alias", s.handleAlias)
 
@@ -227,6 +229,15 @@ func (s *Server) handleProbeSIM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, sim)
+}
+
+func (s *Server) handleRescanUSB(w http.ResponseWriter, r *http.Request) {
+	bindings, err := s.ctrl.RescanUSB(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusConflict, ErrorResponse{Error: err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, bindings)
 }
 
 func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {

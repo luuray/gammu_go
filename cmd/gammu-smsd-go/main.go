@@ -288,7 +288,7 @@ func extractWizardOrScanArgs(args []string) (string, []string, bool) {
 }
 
 // shouldDispatchCLI inspects argv to determine whether the user invoked a CLI client
-// subcommand (status/devices/ttys/sims/list/send/alias/version/help), allowing global
+// subcommand (status/devices/usb/rescan/send/alias/version/help), allowing global
 // flags like -socket, -config, or -json to appear before the subcommand.
 func shouldDispatchCLI(args []string) bool {
 	for i := 0; i < len(args); i++ {
@@ -318,6 +318,9 @@ func (c *daemonController) DBHealth() store.DBHealthSnapshot         { return c.
 func (c *daemonController) DeviceSnapshots() []worker.DeviceStatusSnapshot { return c.mgr.Snapshots() }
 func (c *daemonController) ProbeSIM(ctx context.Context, port string) (gammu.SIMIdentity, error) {
 	return c.mgr.ProbeSIM(ctx, port)
+}
+func (c *daemonController) RescanUSB(ctx context.Context) ([]worker.USBBinding, error) {
+	return c.mgr.RescanUSB(ctx, wizard.ScanUSB)
 }
 func (c *daemonController) QueueStats(ctx context.Context) (store.QueueStats, error) {
 	return c.store.GetQueueStats(ctx)
