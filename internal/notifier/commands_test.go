@@ -30,8 +30,9 @@ type fakeServiceController struct {
 		text      string
 		creatorID string
 	}
-	sendFn func(ctx context.Context, phoneID, recipient, text, creatorID string) (worker.SendSMSOutcome, error)
-	bindFn func(ctx context.Context, selector, alias, label string) (worker.ResolvedSIM, string, error)
+	sendFn   func(ctx context.Context, phoneID, recipient, text, creatorID string) (worker.SendSMSOutcome, error)
+	bindFn   func(ctx context.Context, selector, alias, label string) (worker.ResolvedSIM, string, error)
+	rescanFn func(context.Context) ([]worker.USBBinding, error)
 }
 
 func (f *fakeServiceController) StartedAt() time.Time                     { return f.startedAt }
@@ -39,6 +40,9 @@ func (f *fakeServiceController) Version() string                          { retu
 func (f *fakeServiceController) InboxStorageMode() string                 { return f.inboxMode }
 func (f *fakeServiceController) DBHealth() store.DBHealthSnapshot         { return f.dbHealth }
 func (f *fakeServiceController) DeviceSnapshots() []worker.DeviceStatusSnapshot { return f.snaps }
+func (f *fakeServiceController) RescanUSB(ctx context.Context) ([]worker.USBBinding, error) {
+	return f.rescanFn(ctx)
+}
 func (f *fakeServiceController) QueueStats(context.Context) (store.QueueStats, error) {
 	return f.stats, nil
 }
@@ -120,7 +124,7 @@ func TestTelegramClientSetMyCommandsAndGetUpdates(t *testing.T) {
 	for _, cmd := range registered.Commands {
 		names = append(names, cmd.Command)
 	}
-	if strings.Join(names, ",") != "status,devices,send,alias,dnd,setcommand,help" {
+	if strings.Join(names, ",") != "status,devices,rescan,send,alias,dnd,setcommand,help" {
 		t.Fatalf("unexpected registered commands: %v", names)
 	}
 
