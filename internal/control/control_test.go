@@ -127,6 +127,31 @@ func (f *fakeCtrl) BindSIMAlias(_ context.Context, selector, alias, label string
 	}, "/dev/ttyUSB2", nil
 }
 
+func TestUSBRescanCLI(t *testing.T) {
+	ln := newPipeListener()
+	srv := NewServer(&fakeCtrl{}, "", nil)
+	srv.Start(ln)
+	defer srv.Shutdown(context.Background())
+	var out, stderr bytes.Buffer
+	run := func(args ...string) int {
+		out.Reset()
+		stderr.Reset()
+		return RunCLI(t.Context(), args, nil, &out, &stderr, "test", ln.DialContext)
+	}
+	if code := run("usb", "rescan"); code != 0 || !strings.Contains(out.String(), "/dev/ttyUSB6") ||
+		!strings.Contains(out.String(), "跳过") {
+		t.Fatalf("usb rescan exit=%d: %s %s", code, out.String(), stderr.String())
+	}
+	var got []worker.USBBinding
+	if code := run("-json", "rescan"); code != 0 || json.Unmarshal(out.Bytes(), &got) != nil ||
+		len(got) != 2 || got[0].OldPort != "/dev/ttyUSB2" || got[1].Skipped == "" {
+		t.Fatalf("rescan json exit=%d: %s %s", code, out.String(), stderr.String())
+	}
+	if code := run("usb", "rescan", "unexpected"); code != 2 {
+		t.Fatalf("invalid arguments returned %d", code)
+	}
+}
+
 func TestControlCLIStatusDevicesSendAndAliasEndToEnd(t *testing.T) {
 	now := time.Date(2026, 12, 10, 11, 0, 0, 0, time.Local)
 	ctrl := &fakeCtrl{

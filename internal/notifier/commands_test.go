@@ -342,10 +342,20 @@ func TestCommandHandlerAuthStatusDevicesAndSend(t *testing.T) {
 		Text:      "/alias /dev/ttyUSB0 boss 老板卡",
 	})
 
+	scans := 0
+	ctrl.rescanFn = func(context.Context) ([]worker.USBBinding, error) {
+		scans++
+		return []worker.USBBinding{{ICCID: "89860011112222333344", OldPort: "ttyUSB0", Port: "ttyUSB3&4"}}, nil
+	}
+	msg := &IncomingMessage{MessageID: 8, From: &MessageUser{ID: 77777}, Chat: MessageChat{ID: -100999}, Text: "/rescan"}
+	h.HandleMessage(t.Context(), msg)
+	msg.From.ID = 10001
+	h.HandleMessage(t.Context(), msg)
+
 	mu.Lock()
 	defer mu.Unlock()
-	if len(replies) != 5 {
-		t.Fatalf("expected 5 replies, got %d", len(replies))
+	if scans != 1 || len(replies) != 6 || !strings.Contains(replies[5].Text, "ttyUSB0 → ttyUSB3&amp;4") {
+		t.Fatalf("unexpected /rescan calls or replies: %d %+v", scans, replies)
 	}
 
 	statusReply := replies[0].Text
