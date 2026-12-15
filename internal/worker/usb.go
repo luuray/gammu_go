@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/luuray/gammu_go/internal/config"
+	"github.com/luuray/gammu_go/internal/gammu"
 )
 
 // USBSlot distinguishes the card to find from evidence read during this scan.
@@ -140,19 +141,25 @@ func (w *DeviceWorker) applyUSB(d usbDecision) {
 	b := d.binding
 	if b.Skipped == "" && b.Port != w.cfg.Port {
 		w.logger.Info("USB rescan remapped TTY", "new_port", b.Port, "iccid", b.ICCID)
-		w.shutdownModem()
-		w.assembler.Reset()
-		w.lastIMEI = ""
-		w.backoff = w.cfg.ReconnectBackoff
+		// Stop routing to the old modem before closing it. A failed reconnect
+		// must not leave its SIM or aliases displayed against the new port.
 		w.statusMu.Lock()
 		w.cfg.Port = b.Port
 		slot := w.cfg.SlotID()
-		w.logger = w.baseLogger.With("slot", slot, "port", b.Port)
-		w.status.Port, w.status.SlotID = b.Port, slot
-		w.status.State, w.status.LastError = StateStarting, ""
-		w.status.IMEI, w.status.NetName, w.status.Signal = "", "", -1
-		w.status.PendingMultipart = 0
+		w.lastInfo = gammu.DeviceInfo{ICCID: b.ICCID}
+		sim := w.resolver.Resolve(w.cfg, w.lastInfo)
+		w.status = DeviceStatusSnapshot{
+			SlotID: slot, Port: b.Port, State: StateStarting, Signal: -1,
+			PhoneID: sim.EffectiveID, Label: sim.Label, PrimaryAlias: sim.PrimaryAlias,
+			Aliases: sim.Aliases, ICCID: sim.ICCID, PhoneNumber: sim.PhoneNumber,
+			BootAttemptDone: w.status.BootAttemptDone, ReconnectCount: w.status.ReconnectCount,
+		}
 		w.statusMu.Unlock()
+		w.shutdownModem()
+		w.logger = w.baseLogger.With("slot", slot, "port", b.Port)
+		w.assembler.Reset()
+		w.lastIMEI = ""
+		w.backoff = w.cfg.ReconnectBackoff
 	}
 	d.applied <- struct{}{}
 	<-d.resume
