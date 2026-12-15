@@ -158,6 +158,21 @@ sudo journalctl -u gammu-smsd-go -f
 | `/dnd` | 查看免打扰时段、策略、预计恢复时间和待补推数量，或在线修改设置 | `/dnd help` |
 | `/help` | 查看所有命令说明与发信示例 | `/help` |
 
+### 过滤串口短暂断线和恢复
+
+在 `config.yaml` 的 `telegram` 下设置 `device_alert_debounce`，重启服务后生效：
+
+```yaml
+telegram:
+  notify_device_events: true
+  device_alert_debounce: 10s
+  device_alert_cooldown: 1m
+```
+
+- 每个串口独立计时。检测到断线后，若 10 秒内重新连上，断线和恢复都不通知，也不进入免打扰汇总。持续离线 10 秒才通知；之后连续在线 10 秒才通知恢复。
+- 启动检查发现异常时也会等待 10 秒，只汇总仍未成功连接过的串口。实时状态、重连和收信照常运行。
+- `device_alert_debounce` 默认 `0s`，即不等待。`device_alert_cooldown` 限制同一串口两次断线告警的最短间隔；开启防抖后，若冷却结束时仍持续离线且已达到防抖时长，会补发该断线告警。
+
 ### 免打扰与汇总补推
 
 默认关闭。要在每天 **23:00 至次日 08:00** 暂停短信和系统通知、早上统一汇总，使用默认配置时直接向 Bot 发送 `/dnd on`。也可以在 `config.yaml` 现有的 `telegram` 节点下加入 `dnd`，然后重启服务：

@@ -100,6 +100,8 @@ telegram:
   retry_scan_interval: 10s # 后台扫描待重试队列的时间间隔
   # 是否向 Telegram 推送串口状态告警（启动未就绪 / 运行期断开 / 重连恢复）
   notify_device_events: true
+  # 每个串口的断线、恢复状态持续多久才通知。示例：10s 内恢复则两条通知都不发。0s 表示立即通知。
+  device_alert_debounce: 0s
   # 单个 TTY 断线告警冷却时间，防止接触不良频繁抖动刷屏
   device_alert_cooldown: 1m
   # 免打扰默认关闭。Telegram /dnd 修改的配置存入 MySQL 并优先使用；/dnd reset 恢复下列设置。
