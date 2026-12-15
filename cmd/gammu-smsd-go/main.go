@@ -133,6 +133,7 @@ func main() {
 		EnqueueSMSPush:      cfg.Telegram.IsEnabled(),
 		NotifyDeviceEvents:  cfg.Telegram.IsEnabled() && cfg.Telegram.NotifyDeviceEventsEnabled(),
 		DeviceAlertCooldown: cfg.Telegram.DeviceAlertCooldown,
+		DeviceAlertDebounce: cfg.Telegram.DeviceAlertDebounce,
 		TriggerNotifier:     triggerFn,
 		LockOSThread:        true,
 	})

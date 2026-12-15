@@ -24,6 +24,7 @@ type Manager struct {
 	logger              *slog.Logger
 	startupCheckTimeout time.Duration
 	notifyDeviceEvents  bool
+	deviceAlertDebounce time.Duration
 	triggerNotifier     func()
 	now                 func() time.Time
 	startedAt           time.Time
@@ -66,6 +67,7 @@ func NewManager(
 		logger:              logger,
 		startupCheckTimeout: cfg.Service.StartupCheckTimeout,
 		notifyDeviceEvents:  opts.NotifyDeviceEvents,
+		deviceAlertDebounce: opts.DeviceAlertDebounce,
 		triggerNotifier:     opts.TriggerNotifier,
 		now:                 nowFn,
 		startedAt:           nowFn(),
@@ -388,11 +390,7 @@ func (m *Manager) monitorStartup(ctx context.Context) {
 			onlineCount++
 			continue
 		}
-		reason := s.LastError
-		if reason == "" {
-			reason = "首次握手超时（仍在初始化）"
-		}
-		failedLines = append(failedLines, fmt.Sprintf("• %s (%s): %s", s.SlotID, s.Port, reason))
+		failedLines = append(failedLines, startupFailure(s))
 	}
 
 	total := len(snaps)
@@ -414,7 +412,33 @@ func (m *Manager) monitorStartup(ctx context.Context) {
 	)
 
 	if m.notifyDeviceEvents && ctx.Err() == nil {
-		content := fmt.Sprintf("⚠️ 服务启动完成，但有 %d/%d 个 TTY 串口未能成功监听（其余 %d 个正常工作），后台正在持续自动重连：\n%s",
+		if m.deviceAlertDebounce > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(m.deviceAlertDebounce):
+			}
+			// Once a port has connected, its runtime monitor owns any
+			// subsequent outage. Claim startup failures atomically with
+			// the first connection so a brief failure has no recovery alert.
+			failedLines = nil
+			onlineCount = 0
+			for _, w := range m.workers {
+				w.statusMu.Lock()
+				if w.status.State == StateOnline {
+					onlineCount++
+				} else if w.status.ConnectedSince.IsZero() {
+					failedLines = append(failedLines, startupFailure(w.status))
+					w.alerts.reportedOffline = true
+				}
+				w.statusMu.Unlock()
+			}
+			offlineCount = len(failedLines)
+			if offlineCount == 0 {
+				return
+			}
+		}
+		content := fmt.Sprintf("⚠️ 服务启动完成，但有 %d/%d 个 TTY 串口未能成功监听（当前 %d 个正常工作），后台正在持续自动重连：\n%s",
 			offlineCount, total, onlineCount, strings.Join(failedLines, "\n"))
 		if _, err := m.store.EnqueueDeviceAlert(ctx, store.DeviceAlertRecord{
 			PhoneID:     "service",
@@ -427,4 +451,12 @@ func (m *Manager) monitorStartup(ctx context.Context) {
 			m.triggerNotifier()
 		}
 	}
+}
+
+func startupFailure(s DeviceStatusSnapshot) string {
+	reason := s.LastError
+	if reason == "" {
+		reason = "首次握手超时（仍在初始化）"
+	}
+	return fmt.Sprintf("• %s (%s): %s", s.SlotID, s.Port, reason)
 }

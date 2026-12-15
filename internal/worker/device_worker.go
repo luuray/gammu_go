@@ -97,6 +97,7 @@ type WorkerOptions struct {
 	EnqueueSMSPush      bool
 	NotifyDeviceEvents  bool
 	DeviceAlertCooldown time.Duration
+	DeviceAlertDebounce time.Duration
 	NodeInspector       NodeInspector
 	SIMResolver         *SIMResolver
 	TriggerNotifier     func()
@@ -127,6 +128,7 @@ type DeviceWorker struct {
 	statusMu sync.RWMutex
 	status   DeviceStatusSnapshot
 	lastInfo gammu.DeviceInfo
+	alerts   *alertWindow // guarded by statusMu; nil for immediate notifications
 
 	// Single-goroutine runtime state (only accessed inside Run).
 	modem              gammu.Modem
@@ -138,8 +140,10 @@ type DeviceWorker struct {
 	consecutiveErrors  int
 	backoff            time.Duration
 	needsRecoveryAlert bool
-	lastOfflineAlertAt time.Time
 	loggedMissingNode  bool
+
+	// Owned by the alert monitor when debouncing, otherwise by Run.
+	lastOfflineAlertAt time.Time
 }
 
 // NewDeviceWorker creates a worker for one configured TTY device.
@@ -175,7 +179,7 @@ func NewDeviceWorker(
 		slotLabel = slotID
 	}
 
-	return &DeviceWorker{
+	w := &DeviceWorker{
 		cfg:           cfg,
 		factory:       factory,
 		store:         st,
@@ -204,6 +208,10 @@ func NewDeviceWorker(
 			Signal:       -1,
 		},
 	}
+	if opts.NotifyDeviceEvents && opts.DeviceAlertDebounce > 0 {
+		w.alerts = &alertWindow{changed: make(chan struct{}, 1)}
+	}
+	return w
 }
 
 // Snapshot returns a thread-safe copy of this worker's current health status.
@@ -301,6 +309,14 @@ func (w *DeviceWorker) Run(ctx context.Context) {
 	}
 
 	defer w.shutdownModem()
+	if w.alerts != nil {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			w.monitorAlerts(ctx)
+		}()
+		defer func() { <-done }()
+	}
 
 	for {
 		if ctx.Err() != nil {
@@ -403,6 +419,11 @@ func (w *DeviceWorker) tryConnect(ctx context.Context) error {
 
 	w.statusMu.Lock()
 	wasRecovering := w.needsRecoveryAlert
+	if w.alerts != nil && w.status.ConnectedSince.IsZero() {
+		// Only announce the first connection if startup reported this port.
+		wasRecovering = w.alerts.reportedOffline
+	}
+	w.needsRecoveryAlert = false
 	w.lastInfo = info
 	w.status.State = StateOnline
 	w.status.ConnectedSince = w.now()
@@ -436,7 +457,6 @@ func (w *DeviceWorker) tryConnect(ctx context.Context) error {
 	)
 
 	if wasRecovering {
-		w.needsRecoveryAlert = false
 		w.enqueueRecoveryAlert(ctx, resolved, info)
 	}
 
@@ -854,6 +874,7 @@ func (w *DeviceWorker) handleRuntimeDisconnect(ctx context.Context, reason strin
 	w.statusMu.Unlock()
 
 	w.needsRecoveryAlert = true
+	disconnectedAt := w.now()
 
 	// Reflect offline state in Gammu's `phones` table.
 	dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -862,25 +883,16 @@ func (w *DeviceWorker) handleRuntimeDisconnect(ctx context.Context, reason strin
 	}
 	cancel()
 
-	// Send rate-limited disconnect alert to Telegram if enabled.
 	if w.opts.NotifyDeviceEvents && ctx.Err() == nil {
-		now := w.now()
-		if w.lastOfflineAlertAt.IsZero() || now.Sub(w.lastOfflineAlertAt) >= w.opts.DeviceAlertCooldown {
-			w.lastOfflineAlertAt = now
-			content := fmt.Sprintf("🔌 运行期间串口连接已断开，后台正在自动重连。\n断开前 SIM：%s（号码：%s ｜ ICCID：%s）\n原因：%s",
-				fallbackDash(prevSIM.Label), fallbackDash(prevSIM.PhoneNumber), fallbackDash(prevSIM.ICCID), reason)
-			if _, err := w.store.EnqueueDeviceAlert(ctx, store.DeviceAlertRecord{
-				PhoneID:     prevSIM.EffectiveID,
-				DeviceLabel: prevSIM.Label,
-				DevicePort:  w.cfg.Port,
-				AlertTime:   now,
-				Content:     content,
-			}); err != nil {
-				w.logger.Warn("enqueue runtime disconnect alert failed", "error", err)
-			} else if w.opts.TriggerNotifier != nil {
-				w.opts.TriggerNotifier()
-			}
-		}
+		content := fmt.Sprintf("🔌 运行期间串口连接已断开，后台正在自动重连。\n断开前 SIM：%s（号码：%s ｜ ICCID：%s）\n原因：%s",
+			fallbackDash(prevSIM.Label), fallbackDash(prevSIM.PhoneNumber), fallbackDash(prevSIM.ICCID), reason)
+		w.notifyState(ctx, StateOffline, store.DeviceAlertRecord{
+			PhoneID:     prevSIM.EffectiveID,
+			DeviceLabel: prevSIM.Label,
+			DevicePort:  w.cfg.Port,
+			AlertTime:   disconnectedAt,
+			Content:     content,
+		})
 	}
 }
 
@@ -890,17 +902,13 @@ func (w *DeviceWorker) enqueueRecoveryAlert(ctx context.Context, sim ResolvedSIM
 	}
 	content := fmt.Sprintf("✅ 串口已恢复连接并重新开始监听短信。\nSIM 标识：%s（别名：%s）\n本机号码：%s\nICCID：%s\nIMEI：%s\n信号：%d%%\n运营商：%s",
 		fallbackDash(sim.EffectiveID), fallbackDash(sim.PrimaryAlias), fallbackDash(sim.PhoneNumber), fallbackDash(sim.ICCID), fallbackDash(info.IMEI), info.Signal, fallbackDash(info.NetName))
-	if _, err := w.store.EnqueueDeviceAlert(ctx, store.DeviceAlertRecord{
+	w.notifyState(ctx, StateOnline, store.DeviceAlertRecord{
 		PhoneID:     sim.EffectiveID,
 		DeviceLabel: sim.Label,
 		DevicePort:  w.cfg.Port,
 		AlertTime:   w.now(),
 		Content:     content,
-	}); err != nil {
-		w.logger.Warn("enqueue recovery alert failed", "error", err)
-	} else if w.opts.TriggerNotifier != nil {
-		w.opts.TriggerNotifier()
-	}
+	})
 }
 
 func (w *DeviceWorker) updateOfflineStatus(reason string) {

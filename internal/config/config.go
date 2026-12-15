@@ -124,6 +124,7 @@ type TelegramConfig struct {
 	RetryScanInterval   time.Duration `yaml:"retry_scan_interval"`
 	NotifyDeviceEvents  *bool         `yaml:"notify_device_events"`
 	DeviceAlertCooldown time.Duration `yaml:"device_alert_cooldown"`
+	DeviceAlertDebounce time.Duration `yaml:"device_alert_debounce"`
 	CommandsEnabled     *bool         `yaml:"commands_enabled"`
 	CommandPollTimeout  time.Duration `yaml:"command_poll_timeout"`
 	AllowedUserIDs      []int64       `yaml:"allowed_user_ids"`
@@ -421,6 +422,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("invalid mysql.inbox_storage_mode %q (expected %q or %q)", c.MySQL.InboxStorageMode, InboxModeMerged, InboxModeRawParts)
 	}
 
+	if c.Telegram.DeviceAlertDebounce < 0 {
+		return errors.New("telegram.device_alert_debounce must not be negative")
+	}
 	if _, err := c.Telegram.DND.Schedule(); err != nil {
 		return fmt.Errorf("telegram.dnd: %w", err)
 	}
