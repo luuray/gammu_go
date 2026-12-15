@@ -2,6 +2,7 @@
 
 基于 **Golang + CGo (`libgammu`)** 实现的 Linux 多串口（TTY）短信接收守护服务：
 - 支持配置单个或多个 TTY 串口并发监听（每个串口独立 `GSM_StateMachine` 与 OS 线程绑定）。
+- **[关闭 WWAN，保留串口收发短信](#关闭-wwan保留串口收发短信可选)**：按模组设置 `devices[].disable_wwan: true`，禁用对应的 Linux USB 网卡。默认关闭此功能。
 - **启动容错 & 运行期断线自愈**：
   - 启动时部分或全部 TTY 未就绪/连接失败**不会导致服务崩溃或阻塞正常端口**；超观察窗口后汇总日志并推送 Telegram 告警，后台按指数退避持续探测重连。
   - 运行期间通过**设备节点 `(Dev, Ino)` 漂移检测** + **`libgammu` 错误分级判定**，实时捕获 USB 拔插、掉线重枚举、AT 假死等故障，立即释放失效句柄与串口锁、将 Gammu `phones` 表置为离线，并在硬件恢复后自动重连、排空离线期间滞留在 SIM 卡的短信。
@@ -108,7 +109,13 @@ devices:
     disable_wwan: true
 ```
 
-服务在串口连接、重连及每次心跳时，根据 TTY（含软链接）定位同一 USB 设备，只对下列网络驱动的接口写入 `authorized=0`。若同一模组配置了多个串口，任一串口开启即可。权限不足或发现不支持的网卡时记录警告，继续收发短信。
+服务在串口连接、重连及每次心跳时，根据 TTY（含软链接）定位同一 USB 设备，对支持的网络接口写入 `authorized=0`。若同一模组配置了多个串口，任一串口开启即可。权限不足或发现不支持的网卡时记录警告，继续收发短信。
+
+| 网络类型 | 支持的 Linux 驱动 |
+| --- | --- |
+| QMI 及厂商驱动 | `qmi_wwan`、`qmi_wwan_q`、`GobiNet`、`sierra_net` |
+| MBIM / NCM | `cdc_mbim`、`cdc_ncm`、`huawei_cdc_ncm` |
+| ECM / RNDIS | `cdc_ether`、`rndis_host` |
 
 **默认 systemd 用户需授权**：用 `lsusb` 查看模组的厂商和产品 ID，用 `lsusb -t` 核对驱动。将以下规则保存为 `/etc/udev/rules.d/90-gammu-wwan.rules`，把示例 `2c7c`、`0125` 换成实际值。这条规则只授予 `gammu-smsd` 写入匹配网络接口的权限。
 
@@ -306,5 +313,6 @@ sudo usermod -aG gammu-smsd <你的用户名>
 
 - **取消操作**：向导中 5 秒内连续按两次 Ctrl+C 可中止输入或串口探测。发送请求在排队时取消会跳过发送；如果已提交给模组后超时，请先确认发送结果再决定是否重试。
 - **启动提示部分 TTY 未就绪**：请检查 `sudo ls -l /dev/ttyUSB*` 权限及用户是否在 `dialout` 组；确认没有同时运行原版 `gammu-smsd` 或 `ModemManager` 占用同一串口（建议停用 `ModemManager`：`sudo systemctl disable --now ModemManager`）。
+- **启用 `disable_wwan` 后网卡仍存在**：先用 `gammu-smsd-go devices` 确认目标串口在线，再运行 `sudo journalctl -u gammu-smsd-go -b -g 'WWAN|disable_wwan'`。若提示 `permission denied`，请核对 [udev 规则](#关闭-wwan保留串口收发短信可选)中的厂商和产品 ID，重载规则后重新插拔模组。若提示 `unsupported network driver`，该驱动会被跳过。成功时日志显示 `disabled USB WWAN interfaces` 和接口编号。
 - **开启底层 AT 指令日志**：将 `log.level: "debug"` 且 `log.gammu_debug: true` 即可实时输出 `libgammu` 与模组的完整 AT 交互日志。
 - **Telegram 推送受限或超时**：在 `telegram.proxy_url` 中配置 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:1080`；网络中断期间所有短信已安全保存在 MySQL `inbox` 与 `telegram_notify_queue`，恢复后自动续推。
