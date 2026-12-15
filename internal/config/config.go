@@ -68,6 +68,7 @@ type DeviceConfig struct {
 	Port                 string        `yaml:"port"`
 	Connection           string        `yaml:"connection"`
 	Model                string        `yaml:"model"`
+	DisableWWAN          bool          `yaml:"disable_wwan"`
 	ICCIDATCmd           string        `yaml:"iccid_at_cmd"`
 	NumberATCmd          string        `yaml:"number_at_cmd"`
 	PollInterval         time.Duration `yaml:"poll_interval"`

@@ -147,6 +147,7 @@ type DeviceWorker struct {
 	backoff            time.Duration
 	needsRecoveryAlert bool
 	loggedMissingNode  bool
+	loggedWWANError    bool
 
 	// Owned by the alert monitor when debouncing, otherwise by Run.
 	lastOfflineAlertAt time.Time
@@ -389,6 +390,8 @@ func (w *DeviceWorker) tryConnect(ctx context.Context) error {
 
 	w.modem = modem
 	w.connectedNode = node
+	w.loggedWWANError = false
+	w.enforceWWAN()
 	w.consecutiveErrors = 0
 	w.backoff = w.cfg.ReconnectBackoff
 	w.assembler.Reset()
@@ -801,6 +804,7 @@ func (w *DeviceWorker) heartbeatOnce(ctx context.Context) {
 	if w.modem == nil {
 		return
 	}
+	w.enforceWWAN()
 	info, err := w.modem.ReadDeviceInfo()
 	if err != nil {
 		w.recordModemError(ctx, "heartbeat", err)
