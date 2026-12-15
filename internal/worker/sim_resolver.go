@@ -80,6 +80,25 @@ func (r *SIMResolver) SetRuntimeAlias(rec store.SIMAliasRecord) {
 	r.runtimeAliases[rec.SIMKey] = rec
 }
 
+// knownICCIDs snapshots cards eligible to fill unassociated USB slots. A
+// phone-only profile or alias is not evidence of a card's ICCID.
+func (r *SIMResolver) knownICCIDs() map[string]bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	ids := make(map[string]bool)
+	for _, profile := range r.profiles {
+		if id := config.CanonicalICCID(profile.ICCID); id != "" {
+			ids[id] = true
+		}
+	}
+	for _, alias := range r.runtimeAliases {
+		if id := config.CanonicalICCID(alias.ICCID); id != "" {
+			ids[id] = true
+		}
+	}
+	return ids
+}
+
 // Resolve computes the current logical SIM identity for a TTY port given its live DeviceInfo.
 func (r *SIMResolver) Resolve(devCfg config.DeviceConfig, info gammu.DeviceInfo) ResolvedSIM {
 	r.mu.RLock()

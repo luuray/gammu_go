@@ -51,7 +51,7 @@ func TestUSBRescanSwapsOwnedPortsAndFindsMovedInterface(t *testing.T) {
 			return gammu.ATPortProbeInfo{ATResponsive: true, ICCID: c}, nil
 		},
 	}
-	got, err := scanUSB(t.Context(), slots, deps)
+	got, err := scanUSB(t.Context(), slots, nil, deps)
 	if err != nil || got[0].Port != "ttyUSB1" || got[1].Port != "ttyUSB0" || got[2].Port != at ||
 		got[3].Skipped == "" || got[3].Port != "ttyUSB7" {
 		t.Fatalf("bindings: %+v, %v", got, err)
@@ -59,13 +59,13 @@ func TestUSBRescanSwapsOwnedPortsAndFindsMovedInterface(t *testing.T) {
 
 	// Without a known interface number, the two AT ports are ambiguous.
 	slots[2].Device.Port = "ttyUSB8"
-	got, err = scanUSB(t.Context(), slots, deps)
+	got, err = scanUSB(t.Context(), slots, nil, deps)
 	if err != nil || got[2].Skipped == "" || got[2].Port != "ttyUSB8" {
 		t.Fatalf("ambiguous binding: %+v, %v", got, err)
 	}
 	slots[2].Device.Port = old
 	nodes[at] = first
-	if _, err := scanUSB(t.Context(), slots, deps); err == nil {
+	if _, err := scanUSB(t.Context(), slots, nil, deps); err == nil {
 		t.Fatal("accepted a symlink pointing to another modem")
 	}
 }
@@ -86,7 +86,7 @@ func TestUSBRescanRejectsPartialSwap(t *testing.T) {
 			return worker.NodeIdentity{}, os.ErrNotExist
 		},
 	}
-	if _, err := scanUSB(t.Context(), slots, deps); err == nil || !strings.Contains(err.Error(), "冲突") {
+	if _, err := scanUSB(t.Context(), slots, nil, deps); err == nil || !strings.Contains(err.Error(), "冲突") {
 		t.Fatalf("two workers allowed on one TTY: %v", err)
 	}
 }

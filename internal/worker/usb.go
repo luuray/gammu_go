@@ -15,9 +15,12 @@ import (
 type USBSlot struct {
 	Device        config.DeviceConfig
 	ExpectedICCID string
+	LastICCID     string
 	OwnedNode     *NodeIdentity
 	LiveICCID     string
 }
+
+type USBScanner func(ctx context.Context, slots []USBSlot, knownICCIDs map[string]bool) ([]USBBinding, error)
 
 // USBBinding describes one slot after a scan. A skipped slot keeps its old path.
 type USBBinding struct {
@@ -42,7 +45,7 @@ type usbDecision struct {
 // RescanUSB lets each worker probe its own modem, then keeps healthy ports
 // polling while the scanner checks free USB interfaces. Reconnects wait until
 // every old handle involved in a move has been released, including swaps.
-func (m *Manager) RescanUSB(ctx context.Context, scan func(context.Context, []USBSlot) ([]USBBinding, error)) ([]USBBinding, error) {
+func (m *Manager) RescanUSB(ctx context.Context, scan USBScanner) ([]USBBinding, error) {
 	if !m.rescanMu.TryLock() {
 		return nil, errors.New("USB 重新扫描正在进行中")
 	}
@@ -78,7 +81,7 @@ func (m *Manager) RescanUSB(ctx context.Context, scan func(context.Context, []US
 			return nil, ctx.Err()
 		}
 	}
-	bindings, err := scan(ctx, slots)
+	bindings, err := scan(ctx, slots, m.resolver.knownICCIDs())
 	if err != nil {
 		return nil, err
 	}
@@ -108,10 +111,7 @@ func (m *Manager) RescanUSB(ctx context.Context, scan func(context.Context, []US
 
 func (w *DeviceWorker) prepareUSB(ctx context.Context, req usbRequest) {
 	w.usbDecision = req.decision
-	slot := USBSlot{Device: w.cfg, ExpectedICCID: w.usbICCID}
-	if slot.ExpectedICCID == "" {
-		slot.ExpectedICCID = w.lastInfo.ICCID
-	}
+	slot := USBSlot{Device: w.cfg, ExpectedICCID: w.usbICCID, LastICCID: w.lastInfo.ICCID}
 	if w.modem != nil && w.verifyDeviceNode(ctx) {
 		node := w.connectedNode
 		slot.OwnedNode = &node
@@ -120,9 +120,6 @@ func (w *DeviceWorker) prepareUSB(ctx context.Context, req usbRequest) {
 			slot.OwnedNode = nil
 		} else if err == nil && req.ctx.Err() == nil {
 			slot.LiveICCID = config.CanonicalICCID(live.ICCID)
-			if slot.ExpectedICCID == "" {
-				slot.ExpectedICCID = slot.LiveICCID
-			}
 			if slot.LiveICCID != "" && slot.LiveICCID != config.CanonicalICCID(w.lastInfo.ICCID) {
 				// A SIM swap need not change the tty inode. Stop polling with
 				// the stale identity even if the scan is later cancelled.
@@ -139,6 +136,10 @@ func (w *DeviceWorker) applyUSB(d usbDecision) {
 		return
 	}
 	b := d.binding
+	if b.Skipped == "" && w.usbICCID == "" {
+		// Keep an inferred association even if the next modem open fails.
+		w.usbICCID = b.ICCID
+	}
 	if b.Skipped == "" && b.Port != w.cfg.Port {
 		w.logger.Info("USB rescan remapped TTY", "new_port", b.Port, "iccid", b.ICCID)
 		// Stop routing to the old modem before closing it. A failed reconnect

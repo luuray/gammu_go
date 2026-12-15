@@ -70,6 +70,14 @@ func NewManager(
 				w.usbICCID = config.CanonicalICCID(sim.ICCID)
 			}
 		}
+		if !matched && devCfg.PhoneID != "" {
+			for _, sim := range cfg.SIMs {
+				if sim.LastPort == "" && strings.EqualFold(sim.ID, devCfg.PhoneID) {
+					w.usbICCID = config.CanonicalICCID(sim.ICCID)
+					break
+				}
+			}
+		}
 		workers = append(workers, w)
 	}
 

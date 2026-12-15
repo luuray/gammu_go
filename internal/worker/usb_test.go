@@ -59,7 +59,7 @@ func TestRescanUSBHandsOffPortsAndWakesOfflineWorker(t *testing.T) {
 	defer mgr.Wait()
 	defer cancel()
 	mgr.Start(ctx)
-	plan := func(_ context.Context, slots []USBSlot) ([]USBBinding, error) {
+	plan := func(_ context.Context, slots []USBSlot, _ map[string]bool) ([]USBBinding, error) {
 		if slots[0].LiveICCID != b || slots[0].ExpectedICCID != a || slots[1].LiveICCID != a ||
 			slots[1].ExpectedICCID != b || slots[2].ExpectedICCID != c || slots[2].OwnedNode != nil {
 			t.Fatalf("wrong scan inputs: %+v", slots)
@@ -71,12 +71,12 @@ func TestRescanUSBHandsOffPortsAndWakesOfflineWorker(t *testing.T) {
 		}, nil
 	}
 	scanCtx, stop := context.WithCancel(ctx)
-	_, err := mgr.RescanUSB(scanCtx, func(ctx context.Context, slots []USBSlot) ([]USBBinding, error) {
+	_, err := mgr.RescanUSB(scanCtx, func(ctx context.Context, slots []USBSlot, known map[string]bool) ([]USBBinding, error) {
 		if _, err := mgr.RescanUSB(ctx, plan); err == nil {
 			t.Fatal("concurrent scan accepted")
 		}
 		stop()
-		return plan(ctx, slots)
+		return plan(ctx, slots, known)
 	})
 	if !errors.Is(err, context.Canceled) || mgr.Snapshots()[0].Port != "ttyUSB0" {
 		t.Fatalf("cancel changed bindings: %v", err)
@@ -124,8 +124,8 @@ func TestRescanUSBReadsHotSwapWithoutLastPort(t *testing.T) {
 	original.mu.Lock()
 	original.info.ICCID = next
 	original.mu.Unlock()
-	_, err := mgr.RescanUSB(ctx, func(_ context.Context, slots []USBSlot) ([]USBBinding, error) {
-		if slots[0].ExpectedICCID != old || slots[0].LiveICCID != next || mgr.Snapshots()[0].State == StateOnline {
+	_, err := mgr.RescanUSB(ctx, func(_ context.Context, slots []USBSlot, _ map[string]bool) ([]USBBinding, error) {
+		if slots[0].LastICCID != old || slots[0].LiveICCID != next || mgr.Snapshots()[0].State == StateOnline {
 			t.Fatalf("hot swap used stale identity: %+v", slots)
 		}
 		return []USBBinding{{ICCID: old, OldPort: "ttyUSB0", Port: "ttyUSB4"}}, nil
