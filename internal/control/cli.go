@@ -72,8 +72,12 @@ func RunCLI(
 		case a == "-json" || a == "--json":
 			globalJSON = true
 			idx++
+		case a == "-h" || a == "--help":
+			printCLIHelp(stdout)
+			return 0
 		default:
-			break
+			fmt.Fprintf(stderr, "未知选项：%s\n", a)
+			return 2
 		}
 	}
 
@@ -85,6 +89,10 @@ func RunCLI(
 	subcmd := strings.ToLower(args[idx])
 	subArgs := args[idx+1:]
 
+	// Accept the original two-word form for existing scripts.
+	if subcmd == "usb" && len(subArgs) != 0 && strings.EqualFold(subArgs[0], "rescan") {
+		subcmd, subArgs = "rescan", subArgs[1:]
+	}
 	switch subcmd {
 	case "help", "-h", "--help":
 		printCLIHelp(stdout)
@@ -96,13 +104,6 @@ func RunCLI(
 		return runStatusCLI(ctx, subArgs, globalSocket, globalConfig, globalJSON, stdout, stderr, dialOverride)
 	case "devices", "ttys", "sims", "list":
 		return runDevicesCLI(ctx, subArgs, globalSocket, globalConfig, globalJSON, stdout, stderr, dialOverride)
-	case "usb":
-		if len(subArgs) == 0 || !strings.EqualFold(subArgs[0], "rescan") {
-			fmt.Fprintln(stderr, "用法: gammu-smsd-go usb rescan [-json] [-socket <path>]")
-			return 2
-		}
-		subArgs = subArgs[1:]
-		fallthrough
 	case "rescan":
 		return runRescanCLI(ctx, subArgs, globalSocket, globalConfig, globalJSON, stdout, stderr, dialOverride)
 	case "send":
@@ -187,7 +188,7 @@ func runDevicesCLI(ctx context.Context, args []string, gSocket, gConfig string, 
 }
 
 func runRescanCLI(ctx context.Context, args []string, gSocket, gConfig string, gJSON bool, stdout, stderr io.Writer, dialOverride DialFunc) int {
-	fs := flag.NewFlagSet("usb rescan", flag.ContinueOnError)
+	fs := flag.NewFlagSet("rescan", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	sock := fs.String("socket", gSocket, "path to daemon control unix socket")
 	cfgPath := fs.String("config", gConfig, "optional config.yaml path to read control_socket")
@@ -219,6 +220,9 @@ func runRescanCLI(ctx context.Context, args []string, gSocket, gConfig string, g
 			result = "跳过：" + b.Skipped
 		} else if b.Port != b.OldPort {
 			result = "已切换，正在重连"
+		}
+		if b.Saved {
+			result += "（配置已保存）"
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", dash(b.ICCID), b.OldPort, b.Port, result)
 	}
@@ -435,43 +439,23 @@ func dash(s string) string {
 }
 
 func printCLIHelp(w io.Writer) {
-	fmt.Fprint(w, `gammu-smsd-go — Linux 多串口 libgammu 短信网关守护服务与命令行工具
+	fmt.Fprint(w, `用法：gammu-smsd-go <命令> [选项]
 
-守护服务模式:
-  gammu-smsd-go [-config /etc/gammu-smsd-go/config.yaml]
-  gammu-smsd-go serve -config /etc/gammu-smsd-go/config.yaml
+在线管理（支持 -json 和 -socket <路径>）：
+  status                       查看服务、数据库和推送队列状态
+  devices                      查看 SIM 卡与串口的实时对应关系
+  rescan                       按 ICCID 匹配 USB 串口，自动保存并立即生效
+  send <卡标识> <号码> <内容>  发送短信，内容为 - 时从标准输入读取
+  alias <卡标识> <别名> [备注] 保存 SIM 别名
 
-交互式配置向导与串口扫描:
-  gammu-smsd-go wizard  [-config /etc/gammu-smsd-go/config.yaml] [-only all|sims|rebind|mysql|telegram]
-      (别名: init, setup, configure)
-      自动扫描 TTY 串口并探测 SIM ICCID / 手机号 / IMEI，交互式完成 SIM 别名、MySQL 与 Telegram 配置
+配置与启动：
+  wizard                       交互式配置 SIM、MySQL 和 Telegram
+  scan                         只读探测本机串口和 SIM 卡
+  rebind                       手动选择串口软链接，确认后写入配置
+  serve [-config <路径>]       启动服务（默认命令）
+  version                      查看版本
 
-  gammu-smsd-go rebind  [-config /etc/gammu-smsd-go/config.yaml] [-format keep|by-path|by-id]
-      按 ICCID / 本机号码重新匹配串口软链接，预览并确认后更新配置
-
-  gammu-smsd-go scan    [-json] [-connection at115200] [-ports /dev/ttyUSB0,...]
-      (别名: probe)
-      只读扫描本机 TTY 串口，检测 AT 响应、模组 IMEI 与 SIM 卡 ICCID / 本机号
-
-命令行管理子命令（连接运行中的守护服务）:
-  gammu-smsd-go status  [-json] [-socket <path>]
-      查看服务整体状态、MySQL 健康度、Telegram 队列与所有串口详情
-
-  gammu-smsd-go devices [-json] [-socket <path>]   (别名: ttys, sims, list)
-      列出当前每个 TTY 物理端口与 SIM 卡（别名、SIM ID、本机号、ICCID、IMEI）的实时映射关系
-
-  gammu-smsd-go usb rescan [-json] [-socket <path>]   (别名: rescan)
-      重新扫描 USB 串口，按完整 ICCID 自动切换运行中的接口，仅本次服务运行有效
-
-  gammu-smsd-go send <卡标识> <收件人号码> <短信内容>
-  gammu-smsd-go send -from <卡标识> -to <收件人号码> -text <短信内容> [-json]
-  echo "多行内容" | gammu-smsd-go send <卡标识> <收件人号码> -
-      按 SIM 别名 / SIM ID / 本机号 / ICCID / 唯一尾号 / 物理端口动态路由发送短信
-
-  gammu-smsd-go alias <卡标识|号码|ICCID|端口> <新别名> [备注名]
-      为 SIM 卡绑定持久化快捷发信别名
-
-  gammu-smsd-go version
-      打印版本号
+示例：gammu-smsd-go rescan
+      gammu-smsd-go send yd1 10086 CXLL
 `)
 }

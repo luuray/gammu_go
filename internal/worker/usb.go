@@ -22,13 +22,7 @@ type USBSlot struct {
 
 type USBScanner func(ctx context.Context, slots []USBSlot, knownICCIDs map[string]bool) ([]USBBinding, error)
 
-// USBBinding describes one slot after a scan. A skipped slot keeps its old path.
-type USBBinding struct {
-	ICCID   string `json:"iccid,omitempty"`
-	OldPort string `json:"old_port"`
-	Port    string `json:"port"`
-	Skipped string `json:"skipped,omitempty"`
-}
+type USBBinding = config.PortBinding
 
 type usbRequest struct {
 	ctx      context.Context
@@ -45,7 +39,7 @@ type usbDecision struct {
 // RescanUSB lets each worker probe its own modem, then keeps healthy ports
 // polling while the scanner checks free USB interfaces. Reconnects wait until
 // every old handle involved in a move has been released, including swaps.
-func (m *Manager) RescanUSB(ctx context.Context, scan USBScanner) ([]USBBinding, error) {
+func (m *Manager) RescanUSB(ctx context.Context, scan USBScanner, save func(context.Context, []USBBinding) error) ([]USBBinding, error) {
 	if !m.rescanMu.TryLock() {
 		return nil, errors.New("USB 重新扫描正在进行中")
 	}
@@ -90,6 +84,13 @@ func (m *Manager) RescanUSB(ctx context.Context, scan USBScanner) ([]USBBinding,
 	}
 	if len(bindings) != len(requests) {
 		return nil, errors.New("USB 扫描结果数量与设备不符")
+	}
+	// The file replacement is the commit point. If saving fails the deferred
+	// channel closes release all workers on their original ports.
+	if save != nil {
+		if err := save(ctx, bindings); err != nil {
+			return nil, fmt.Errorf("保存配置失败，未切换串口：%w", err)
+		}
 	}
 
 	// Once committed, finish the whole handoff even if the client leaves.

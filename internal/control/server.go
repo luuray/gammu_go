@@ -122,6 +122,7 @@ func NewServer(ctrl Controller, socketPath string, logger *slog.Logger) *Server 
 	mux.HandleFunc("/v1/status", s.handleStatus)
 	mux.HandleFunc("/v1/devices", s.handleDevices)
 	mux.HandleFunc("POST /v1/probe-sim", s.handleProbeSIM)
+	mux.HandleFunc("POST /v1/rescan", s.handleRescanUSB)
 	mux.HandleFunc("POST /v1/usb/rescan", s.handleRescanUSB)
 	mux.HandleFunc("/v1/send", s.handleSend)
 	mux.HandleFunc("/v1/alias", s.handleAlias)

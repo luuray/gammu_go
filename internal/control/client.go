@@ -97,7 +97,7 @@ func (c *Client) ProbeSIM(ctx context.Context, port string) (gammu.SIMIdentity, 
 
 func (c *Client) RescanUSB(ctx context.Context) ([]worker.USBBinding, error) {
 	var bindings []worker.USBBinding
-	err := c.doJSON(ctx, http.MethodPost, "/v1/usb/rescan", nil, &bindings)
+	err := c.doJSON(ctx, http.MethodPost, "/v1/rescan", nil, &bindings)
 	return bindings, err
 }
 

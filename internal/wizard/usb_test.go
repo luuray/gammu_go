@@ -51,7 +51,7 @@ func TestUSBRescanLegacyOfflinePool(t *testing.T) {
 		return scanUSB(ctx, slots, known, deps)
 	}
 	for _, want := range [][]string{{"ttyUSB4", "ttyUSB6", "ttyUSB5"}, {"ttyUSB6", "ttyUSB4", "ttyUSB5"}} {
-		got, err := mgr.RescanUSB(ctx, scan)
+		got, err := mgr.RescanUSB(ctx, scan, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

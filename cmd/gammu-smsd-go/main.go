@@ -27,6 +27,9 @@ var (
 
 func main() {
 	rawArgs := os.Args[1:]
+	if len(rawArgs) == 1 && (rawArgs[0] == "-h" || rawArgs[0] == "--help") {
+		rawArgs = []string{"help"}
+	}
 	if subcmd, subArgs, ok := extractWizardOrScanArgs(rawArgs); ok {
 		var code int
 		if wizard.IsWizardSubcommand(subcmd) {
@@ -204,6 +207,7 @@ func main() {
 
 	ctrl := &daemonController{
 		mgr:       mgr,
+		bindings:  config.NewBindingFile(*configPath, cfg),
 		store:     st,
 		version:   version,
 		inboxMode: cfg.MySQL.InboxStorageMode,
@@ -306,6 +310,7 @@ func shouldDispatchCLI(args []string) bool {
 
 type daemonController struct {
 	mgr       *worker.Manager
+	bindings  *config.BindingFile
 	store     store.Store
 	version   string
 	inboxMode string
@@ -320,7 +325,7 @@ func (c *daemonController) ProbeSIM(ctx context.Context, port string) (gammu.SIM
 	return c.mgr.ProbeSIM(ctx, port)
 }
 func (c *daemonController) RescanUSB(ctx context.Context) ([]worker.USBBinding, error) {
-	return c.mgr.RescanUSB(ctx, wizard.ScanUSB)
+	return c.mgr.RescanUSB(ctx, wizard.ScanUSB, c.bindings.Save)
 }
 func (c *daemonController) QueueStats(ctx context.Context) (store.QueueStats, error) {
 	return c.store.GetQueueStats(ctx)

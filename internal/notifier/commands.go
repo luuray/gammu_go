@@ -23,7 +23,7 @@ var validRecipientRegexp = regexp.MustCompile(`^\+?[0-9]{3,20}$`)
 var DefaultBotCommands = []BotCommand{
 	{Command: "status", Description: "查看服务运行状态与各串口当前 SIM 卡详情"},
 	{Command: "devices", Description: "查看在线 SIM 卡别名、号码、ICCID 与挂载端口"},
-	{Command: "rescan", Description: "重新扫描 USB 串口，按 ICCID 自动匹配并切换接口"},
+	{Command: "rescan", Description: "按 ICCID 匹配 USB 串口并自动保存配置"},
 	{Command: "send", Description: "按 SIM 别名/号码/ICCID 发短信: /send <卡标识> <号码> <内容>"},
 	{Command: "alias", Description: "为 SIM 卡设置快捷发信别名: /alias <卡标识> <别名> [备注]"},
 	{Command: "dnd", Description: "管理免打扰时段、短信和系统通知策略，查看待推送数量"},
@@ -427,7 +427,11 @@ func (h *CommandHandler) rescanUSB(ctx context.Context) string {
 	}
 	var out strings.Builder
 	out.WriteString("<b>USB 扫描完成</b>\n")
+	saved := 0
 	for _, b := range bindings {
+		if b.Saved {
+			saved++
+		}
 		fmt.Fprintf(&out, "• <code>%s</code> %s", html.EscapeString(b.ICCID), html.EscapeString(b.OldPort))
 		switch {
 		case b.Skipped != "":
@@ -438,7 +442,10 @@ func (h *CommandHandler) rescanUSB(ctx context.Context) string {
 			fmt.Fprintf(&out, " → %s（正在重连）\n", html.EscapeString(b.Port))
 		}
 	}
-	out.WriteString("本次切换仅在服务运行期间有效。发送 /devices 查看连接状态。")
+	if saved > 0 {
+		fmt.Fprintf(&out, "已保存 %d 项绑定。", saved)
+	}
+	out.WriteString("发送 /devices 查看连接状态。")
 	return out.String()
 }
 
@@ -594,7 +601,7 @@ func (h *CommandHandler) buildHelpReply() string {
 		"━━━━━━━━━━━━━━\n" +
 		"• /status — 查看服务运行时长、推送队列及各串口当前 SIM 卡状态\n" +
 		"• /devices — 查看在线 SIM 卡别名、本机号、ICCID 与当前物理端口\n" +
-		"• /rescan — 重新扫描 USB 串口，按 ICCID 自动切换接口\n" +
+		"• /rescan — 按 ICCID 匹配 USB 串口并自动保存配置\n" +
 		"• <code>/send &lt;别名/号码/ICCID/尾号&gt; &lt;收件人&gt; &lt;内容&gt;</code> — 动态定位指定 SIM 卡发送短信（支持长短信与多行）\n" +
 		"• <code>/alias &lt;卡标识/端口&gt; &lt;新别名&gt; [备注]</code> — 为 SIM 卡绑定持久化快捷别名\n" +
 		"• /setcommand — 重新注册机器人的默认命令菜单\n" +
